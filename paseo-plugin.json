@@ -1,0 +1,14 @@
+{
+  "id": "paseo-fleet-sync",
+  "name": "Fleet Sync",
+  "description": "Synchronize enabled/disabled Paseo plugins and plugin settings across multiple hosts using a private Git repository.",
+  "translations": {
+    "zh-CN": {
+      "name": "多机同步",
+      "description": "通过私有 Git 仓库在多台 Paseo 主机间同步插件启停状态与白名单插件配置。"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.18.2"
+  }
+}
