@@ -12,7 +12,7 @@ Each host stores a local 3-way sync baseline under `~/.local/state/paseo-fleet-s
 - If only the local host has plugin or whitelisted settings changes since its last synced baseline, the host exports, commits, and pushes them to the private repository so other hosts pick them up automatically.
 - If both the local host and the remote repository changed concurrently, automatic sync pauses and prompts you in the UI to either apply remote changes or force-push local changes.
 
-The plugin does not pin plugin versions during config convergence; you can trigger manual updates for all enabled plugins from the Fleet Sync screen. Local `{{HOME}}` placeholders in external settings files are expanded per host.
+When plugin revision syncing is enabled (default), Fleet Sync also records the installed revision of each enabled plugin (and Fleet Sync itself) in `manifest.json`. Upgrading a plugin on any host propagates that tested revision to peer hosts without blindly pulling unreviewed upstream code in the background. Local `{{HOME}}` placeholders in external settings files are expanded per host.
 
 ## Setup
 

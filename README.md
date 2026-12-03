@@ -13,8 +13,9 @@ Works both as a **native Paseo plugin** (desktop / web / mobile with host picker
     - **Only local changed** → exports local plugin/settings changes, commits (with automatic fallback git identity if unset), and pushes so every peer host receives them automatically.
     - **Both changed concurrently** → pauses auto-sync and surfaces a conflict banner with one-click **Keep Remote** or **Keep Local (Force Export & Push)** resolution.
     - **Push failure rollback** → resets the staging repo cleanly to `HEAD` on auto-push network errors so the working tree never diverges.
-- **Plugin convergence & manual updates**:
+- **Plugin convergence & revision propagation**:
   - Ensures every plugin in `manifest.plugins.enabled` is installed and enabled (and migrates local directory installs to Git when declared as `github:` / `git:`).
+  - Tracks installed plugin revisions (`syncPluginRevisions`, default enabled): whenever you upgrade a plugin on any host, its tested commit/version is exported to `manifest.json` and automatically propagated to peer hosts (pinning direct Git/npm plugins to that exact revision and updating registry plugins to their reviewed registry pin). Also supports detached self-updates for `paseo-fleet-sync`.
   - Ensures every plugin in `manifest.plugins.disabled` is disabled if present (and never installs missing disabled plugins).
   - Includes a manual **Update All Plugins** action (`fleet.update-plugins` / `update-plugins`) that updates all enabled managed plugins and safely schedules detached self-updates for `paseo-fleet-sync`.
 - **Settings sync**:

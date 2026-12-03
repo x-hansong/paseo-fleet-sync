@@ -68,6 +68,7 @@ export function FleetSyncSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         language: values.language,
         autoPullApply: values.autoPullApply,
         autoExportPush: values.autoExportPush,
+        syncPluginRevisions: values.syncPluginRevisions,
         autoSyncIntervalMinutes: values.autoSyncIntervalMinutes,
         ...overrides,
       },
@@ -109,6 +110,15 @@ export function FleetSyncSettingsScreen({ theme, layout }: PluginSurfaceProps) {
             disabled={state.saving}
             onValueChange={(autoExportPush) => {
               void saveAll({ autoExportPush });
+            }}
+          />
+          <SettingsSwitch
+            label={t("syncRevisionsLabel")}
+            hint={t("syncRevisionsHint")}
+            value={values.syncPluginRevisions}
+            disabled={state.saving}
+            onValueChange={(syncPluginRevisions) => {
+              void saveAll({ syncPluginRevisions });
             }}
           />
           <SettingsSelect<AutoSyncInterval>

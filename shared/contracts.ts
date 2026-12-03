@@ -7,6 +7,7 @@ export const pluginActionSchema = z.enum([
   "enable",
   "disable",
   "migrate-to-git",
+  "update",
 ]);
 
 export const pluginPlanItemSchema = z.object({
@@ -19,6 +20,8 @@ export const pluginPlanItemSchema = z.object({
   currentEnabled: z.boolean().nullable(),
   currentStatus: z.string().nullable(),
   currentKind: z.string().nullable(),
+  currentRevision: z.string().nullable().optional(),
+  desiredRevision: z.string().nullable().optional(),
   detail: z.string(),
 });
 

@@ -20,6 +20,8 @@ export const fleetSyncSettingsSchema = z.object({
   autoPullApply: z.boolean().catch(true),
   /** Automatically export, commit, and push when this host changes since the last synced baseline. */
   autoExportPush: z.boolean().catch(true),
+  /** Track and sync installed plugin revisions across hosts (upgrade once, converge everywhere). */
+  syncPluginRevisions: z.boolean().catch(true),
   /** Background auto-sync check interval in minutes. */
   autoSyncIntervalMinutes: autoSyncIntervalSchema.catch("15"),
 });

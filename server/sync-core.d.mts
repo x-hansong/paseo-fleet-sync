@@ -12,6 +12,7 @@ export interface RuntimeSyncOptions {
   homeDir?: string;
   paseoHome?: string;
   stateDir?: string;
+  syncPluginRevisions?: boolean;
 }
 
 export function inspectHost(
@@ -29,7 +30,7 @@ export function cloneOrPullRepo(rawOpts?: RuntimeSyncOptions): Promise<{
 
 export function applySync(
   rawOpts?: RuntimeSyncOptions,
-  applyOpts?: { pullFirst?: boolean },
+  applyOpts?: { pullFirst?: boolean; detachedSelfUpdate?: boolean },
 ): Promise<{
   ok: boolean;
   backupId: string | null;
@@ -61,6 +62,7 @@ export function runMutualSyncCycle(
   cycleOpts?: {
     allowPullApply?: boolean;
     allowExportPush?: boolean;
+    detachedSelfUpdate?: boolean;
     reason?: string;
   },
 ): Promise<{

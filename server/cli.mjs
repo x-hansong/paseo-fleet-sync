@@ -55,6 +55,8 @@ function parseArgs(argv) {
       flags.checkOnly = true;
     } else if (token === "--no-self") {
       flags.includeSelf = false;
+    } else if (token === "--no-revisions") {
+      opts.syncPluginRevisions = false;
     } else if (token === "--message" || token === "-m") {
       flags.commitMessage = args.shift() || "";
     } else if (token === "--help" || token === "-h") {
@@ -89,6 +91,7 @@ Options:
   --url <git-url>                       Git remote URL when cloning
   --cli <path>                          Explicit path to paseo CLI binary
   --paseo-home <path>                   Override PASEO_HOME
+  --no-revisions                        Skip plugin revision tracking/convergence
   --json                                Print raw JSON output
 `);
 }
@@ -142,6 +145,7 @@ async function main() {
     const res = await runMutualSyncCycle(opts, {
       allowPullApply: flags.allowPull,
       allowExportPush: flags.allowPush,
+      detachedSelfUpdate: false,
       reason: "cli",
     });
     if (flags.json) {
@@ -169,7 +173,10 @@ async function main() {
   }
 
   if (command === "apply") {
-    const res = await applySync(opts, { pullFirst: flags.pullFirst });
+    const res = await applySync(opts, {
+      pullFirst: flags.pullFirst,
+      detachedSelfUpdate: false,
+    });
     if (flags.json) {
       console.log(JSON.stringify(res, null, 2));
     } else {

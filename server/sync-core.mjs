@@ -10,6 +10,7 @@ const execFileAsync = promisify(execFile);
 export const DEFAULT_SELF_PLUGIN_ID = "paseo-fleet-sync";
 export const DEFAULT_REPO_REL_PATH = path.join(".config", "paseo", "sync-config");
 export const DEFAULT_REPO_URL = "";
+export const SNAPSHOT_SCHEMA_VERSION = 2;
 
 /**
  * @param {string} [msg]
@@ -244,6 +245,7 @@ export function walkFilesRel(dir, baseDir = dir) {
  * @param {string} [opts.homeDir]
  * @param {string} [opts.paseoHome]
  * @param {string} [opts.stateDir]
+ * @param {boolean} [opts.syncPluginRevisions]
  */
 export function resolveRuntimeOptions(opts = {}) {
   const homeDir = opts.homeDir || os.homedir();
@@ -257,7 +259,8 @@ export function resolveRuntimeOptions(opts = {}) {
     opts.stateDir ||
     process.env.PASEO_SYNC_STATE ||
     path.join(homeDir, ".local", "state", "paseo-fleet-sync");
-  return { homeDir, paseoHome, repoPath, repoUrl, cliPath, stateDir };
+  const syncPluginRevisions = opts.syncPluginRevisions !== false;
+  return { homeDir, paseoHome, repoPath, repoUrl, cliPath, stateDir, syncPluginRevisions };
 }
 
 /**
@@ -479,13 +482,32 @@ async function listInstalledPlugins(cliPath, env) {
 }
 
 /**
+ * Extract installed revision string from a `paseo plugin ls --json` entry.
+ * @param {any} plugin
+ */
+function getInstalledRevision(plugin) {
+  const rev = plugin?.installation?.currentRevision ?? plugin?.commit ?? null;
+  return typeof rev === "string" && rev.trim() ? rev.trim() : null;
+}
+
+/**
+ * Shorten a git commit hash for display while preserving semver strings.
+ * @param {string | null | undefined} rev
+ */
+function shortRev(rev) {
+  if (!rev) return "?";
+  return /^[0-9a-f]{12,}$/i.test(rev) ? rev.slice(0, 8) : rev;
+}
+
+/**
  * Compute desired plugin and setting plans without mutating anything.
  * @param {any} manifest
  * @param {any[]} installedPlugins
- * @param {{ repoPath: string; paseoHome: string; homeDir: string }} ctx
+ * @param {{ repoPath: string; paseoHome: string; homeDir: string; syncPluginRevisions?: boolean }} ctx
  */
 export function computeDiffPlans(manifest, installedPlugins, ctx) {
   const selfId = manifest.selfPluginId || DEFAULT_SELF_PLUGIN_ID;
+  const syncPluginRevisions = ctx.syncPluginRevisions !== false;
   const byId = new Map(installedPlugins.map((p) => [p.id, p]));
   const managedIds = new Set([selfId]);
 
@@ -498,6 +520,9 @@ export function computeDiffPlans(manifest, installedPlugins, ctx) {
     managedIds.add(item.id);
     const current = byId.get(item.id);
     const currentKind = current?.installation?.identity?.kind ?? null;
+    const currentRevision = getInstalledRevision(current);
+    const desiredRevision =
+      typeof item.revision === "string" && item.revision.trim() ? item.revision.trim() : null;
     const desiredIsGit =
       typeof item.installSpec === "string" &&
       (item.installSpec.startsWith("github:") || item.installSpec.startsWith("git:"));
@@ -513,6 +538,8 @@ export function computeDiffPlans(manifest, installedPlugins, ctx) {
         currentEnabled: null,
         currentStatus: null,
         currentKind: null,
+        currentRevision: null,
+        desiredRevision,
         detail: `Install from ${item.installSpec}${item.ref ? ` (${item.ref})` : ""}`,
       });
     } else if (desiredIsGit && currentKind === "directory") {
@@ -526,6 +553,8 @@ export function computeDiffPlans(manifest, installedPlugins, ctx) {
         currentEnabled: Boolean(current.enabled),
         currentStatus: current.status ?? null,
         currentKind,
+        currentRevision,
+        desiredRevision,
         detail: `Migrate local directory install to ${item.installSpec}${item.ref ? ` (${item.ref})` : ""}`,
       });
     } else if (!current.enabled) {
@@ -539,7 +568,30 @@ export function computeDiffPlans(manifest, installedPlugins, ctx) {
         currentEnabled: false,
         currentStatus: current.status ?? null,
         currentKind,
+        currentRevision,
+        desiredRevision,
         detail: "Enable installed plugin",
+      });
+    } else if (
+      syncPluginRevisions &&
+      desiredRevision &&
+      currentRevision &&
+      currentKind !== "directory" &&
+      currentRevision !== desiredRevision
+    ) {
+      pluginPlan.push({
+        id: item.id,
+        desired: "enabled",
+        action: "update",
+        installSpec: item.installSpec ?? null,
+        ref: item.ref ?? null,
+        installed: true,
+        currentEnabled: true,
+        currentStatus: current.status ?? null,
+        currentKind,
+        currentRevision,
+        desiredRevision,
+        detail: `Update revision ${shortRev(currentRevision)} -> ${shortRev(desiredRevision)}`,
       });
     } else {
       pluginPlan.push({
@@ -552,7 +604,40 @@ export function computeDiffPlans(manifest, installedPlugins, ctx) {
         currentEnabled: true,
         currentStatus: current.status ?? null,
         currentKind,
-        detail: `Running (${currentKind || "installed"})`,
+        currentRevision,
+        desiredRevision,
+        detail: `Running (${currentKind || "installed"}${currentRevision ? ` · ${shortRev(currentRevision)}` : ""})`,
+      });
+    }
+  }
+
+  // Track self plugin (paseo-fleet-sync) revision convergence when enabled.
+  const desiredSelfRevision =
+    typeof manifest.selfRevision === "string" && manifest.selfRevision.trim()
+      ? manifest.selfRevision.trim()
+      : null;
+  const currentSelf = byId.get(selfId);
+  if (syncPluginRevisions && desiredSelfRevision && currentSelf) {
+    const currentSelfKind = currentSelf?.installation?.identity?.kind ?? null;
+    const currentSelfRevision = getInstalledRevision(currentSelf);
+    if (
+      currentSelfKind !== "directory" &&
+      currentSelfRevision &&
+      currentSelfRevision !== desiredSelfRevision
+    ) {
+      pluginPlan.push({
+        id: selfId,
+        desired: "enabled",
+        action: "update",
+        installSpec: null,
+        ref: null,
+        installed: true,
+        currentEnabled: Boolean(currentSelf.enabled),
+        currentStatus: currentSelf.status ?? null,
+        currentKind: currentSelfKind,
+        currentRevision: currentSelfRevision,
+        desiredRevision: desiredSelfRevision,
+        detail: `Update Fleet Sync ${shortRev(currentSelfRevision)} -> ${shortRev(desiredSelfRevision)}`,
       });
     }
   }
@@ -572,6 +657,8 @@ export function computeDiffPlans(manifest, installedPlugins, ctx) {
         currentEnabled: true,
         currentStatus: current.status ?? null,
         currentKind: current?.installation?.identity?.kind ?? null,
+        currentRevision: getInstalledRevision(current),
+        desiredRevision: null,
         detail: "Disable plugin on this host",
       });
     } else {
@@ -585,6 +672,8 @@ export function computeDiffPlans(manifest, installedPlugins, ctx) {
         currentEnabled: current ? Boolean(current.enabled) : null,
         currentStatus: current?.status ?? null,
         currentKind: current?.installation?.identity?.kind ?? null,
+        currentRevision: getInstalledRevision(current),
+        desiredRevision: null,
         detail: current ? "Already disabled" : "Not installed (satisfies disabled)",
       });
     }
@@ -716,27 +805,44 @@ export function computeDiffPlans(manifest, installedPlugins, ctx) {
 }
 
 /**
- * Compute a deterministic SHA-256 snapshot of the host's syncable plugin list & whitelisted settings.
+ * Compute a deterministic SHA-256 snapshot of the host's syncable plugin list,
+ * optional installed revisions, and whitelisted settings.
  * Used as the 3-way baseline for safe mutual multi-host sync without echo loops or silent clobbering.
  * @param {any} manifest
  * @param {any[]} installedPlugins
- * @param {{ paseoHome: string; homeDir: string }} ctx
+ * @param {{ paseoHome: string; homeDir: string; syncPluginRevisions?: boolean; overrideSelfRevision?: string | null }} ctx
  */
 export function computeLocalSnapshot(manifest, installedPlugins, ctx) {
   const selfId = manifest.selfPluginId || DEFAULT_SELF_PLUGIN_ID;
+  const syncPluginRevisions = ctx.syncPluginRevisions !== false;
   const enabledIds = [];
   const disabledSet = new Set(manifest.plugins?.disabled ?? []);
   const enabledIdSet = new Set();
+  /** @type {Record<string, string>} */
+  const revisions = {};
+  let selfRevision = null;
 
   for (const plugin of [...installedPlugins].sort((a, b) => a.id.localeCompare(b.id))) {
-    if (!plugin?.id || plugin.id === selfId) continue;
+    if (!plugin?.id) continue;
+    if (plugin.id === selfId) {
+      selfRevision = getInstalledRevision(plugin);
+      continue;
+    }
     if (plugin.enabled) {
       enabledIds.push(plugin.id);
       enabledIdSet.add(plugin.id);
       disabledSet.delete(plugin.id);
+      if (syncPluginRevisions) {
+        const rev = getInstalledRevision(plugin);
+        if (rev) revisions[plugin.id] = rev;
+      }
     } else {
       disabledSet.add(plugin.id);
     }
+  }
+
+  if (ctx.overrideSelfRevision !== undefined) {
+    selfRevision = ctx.overrideSelfRevision;
   }
 
   const disabledIds = [...disabledSet]
@@ -783,6 +889,7 @@ export function computeLocalSnapshot(manifest, installedPlugins, ctx) {
     plugins: {
       enabled: enabledIds,
       disabled: disabledIds,
+      ...(syncPluginRevisions ? { revisions, selfRevision } : {}),
     },
     files,
   });
@@ -801,6 +908,7 @@ export function readSyncState(stateDir) {
       version: 1,
       baseline: null,
       pendingApplyCommit: null,
+      pendingSelfRevision: null,
       lastRunAt: null,
       lastOutcome: "idle",
       lastMessage: null,
@@ -813,6 +921,7 @@ export function readSyncState(stateDir) {
       version: 1,
       baseline: parsed.baseline ?? null,
       pendingApplyCommit: typeof parsed.pendingApplyCommit === "string" ? parsed.pendingApplyCommit : null,
+      pendingSelfRevision: typeof parsed.pendingSelfRevision === "string" ? parsed.pendingSelfRevision : null,
       lastRunAt: typeof parsed.lastRunAt === "string" ? parsed.lastRunAt : null,
       lastOutcome: typeof parsed.lastOutcome === "string" ? parsed.lastOutcome : "idle",
       lastMessage: typeof parsed.lastMessage === "string" ? parsed.lastMessage : null,
@@ -823,6 +932,7 @@ export function readSyncState(stateDir) {
       version: 1,
       baseline: null,
       pendingApplyCommit: null,
+      pendingSelfRevision: null,
       lastRunAt: null,
       lastOutcome: "idle",
       lastMessage: null,
@@ -896,19 +1006,22 @@ async function getGitIdentityArgs(repoPath, hostname, env) {
 
 /**
  * Record the current host state as the last synced baseline in sync-state.json.
- * @param {{ stateDir: string; repoPath: string; homeDir: string }} opts
+ * @param {{ stateDir: string; repoPath: string; homeDir: string; syncPluginRevisions?: boolean }} opts
  * @param {string} paseoHome
  * @param {NodeJS.ProcessEnv} env
  * @param {any} manifest
  * @param {any[]} installedPlugins
- * @param {{ lastOutcome?: string; lastMessage?: string | null; lastRunAt?: string }} [meta]
+ * @param {{ lastOutcome?: string; lastMessage?: string | null; lastRunAt?: string; overrideSelfRevision?: string | null; pendingSelfRevision?: string | null }} [meta]
  */
 async function recordSyncBaseline(opts, paseoHome, env, manifest, installedPlugins, meta = {}) {
   const fullCommit = await getFullHeadCommit(opts.repoPath, env);
   const shortCommit = fullCommit ? fullCommit.slice(0, 7) : null;
+  const syncPluginRevisions = opts.syncPluginRevisions !== false;
   const { hash } = computeLocalSnapshot(manifest, installedPlugins, {
     paseoHome,
     homeDir: opts.homeDir,
+    syncPluginRevisions,
+    overrideSelfRevision: meta.overrideSelfRevision,
   });
   const prev = readSyncState(opts.stateDir);
   const now = new Date().toISOString();
@@ -917,10 +1030,14 @@ async function recordSyncBaseline(opts, paseoHome, env, manifest, installedPlugi
     baseline: {
       commit: fullCommit,
       shortCommit,
+      snapshotVersion: SNAPSHOT_SCHEMA_VERSION,
+      syncPluginRevisions,
       snapshotHash: hash,
       recordedAt: now,
     },
     pendingApplyCommit: null,
+    pendingSelfRevision:
+      meta.pendingSelfRevision !== undefined ? meta.pendingSelfRevision : null,
     lastRunAt: meta.lastRunAt ?? prev.lastRunAt,
     lastOutcome: meta.lastOutcome ?? prev.lastOutcome,
     lastMessage: meta.lastMessage !== undefined ? meta.lastMessage : prev.lastMessage,
@@ -935,17 +1052,26 @@ async function recordSyncBaseline(opts, paseoHome, env, manifest, installedPlugi
  * @param {string} stateDir
  * @param {any} manifest
  * @param {any[]} installedPlugins
- * @param {{ paseoHome: string; homeDir: string }} ctx
+ * @param {{ paseoHome: string; homeDir: string; syncPluginRevisions?: boolean }} ctx
  */
 export function evaluateLocalBaseline(stateDir, manifest, installedPlugins, ctx) {
+  const syncPluginRevisions = ctx.syncPluginRevisions !== false;
   const syncState = readSyncState(stateDir);
-  const current = computeLocalSnapshot(manifest, installedPlugins, ctx);
-  const hasBaseline = Boolean(syncState.baseline?.snapshotHash);
-  const localChanged = hasBaseline ? current.hash !== syncState.baseline.snapshotHash : false;
+  const current = computeLocalSnapshot(manifest, installedPlugins, {
+    ...ctx,
+    syncPluginRevisions,
+  });
+  const compatibleBaseline =
+    Boolean(syncState.baseline?.snapshotHash) &&
+    syncState.baseline?.snapshotVersion === SNAPSHOT_SCHEMA_VERSION &&
+    Boolean(syncState.baseline?.syncPluginRevisions) === syncPluginRevisions;
+  const localChanged = compatibleBaseline
+    ? current.hash !== syncState.baseline.snapshotHash
+    : false;
   return {
     syncState,
     current,
-    hasBaseline,
+    hasBaseline: compatibleBaseline,
     localChanged,
   };
 }
@@ -987,6 +1113,7 @@ export async function inspectHost(rawOpts = {}, fetchRemote = false) {
         repoPath: opts.repoPath,
         paseoHome: host.paseoHome,
         homeDir: opts.homeDir,
+        syncPluginRevisions: opts.syncPluginRevisions,
       });
       plugins = computed.pluginPlan;
       settings = computed.settingsPlan;
@@ -994,6 +1121,7 @@ export async function inspectHost(rawOpts = {}, fetchRemote = false) {
       const baselineEval = evaluateLocalBaseline(opts.stateDir, manifest, installed, {
         paseoHome: host.paseoHome,
         homeDir: opts.homeDir,
+        syncPluginRevisions: opts.syncPluginRevisions,
       });
       localChangesDetected = baselineEval.localChanged;
     } catch (err) {
@@ -1177,13 +1305,69 @@ export function listBackups(rawOpts = {}) {
 }
 
 /**
+ * Update a single installed plugin toward its desired revision, respecting Paseo's
+ * rule that registry plugins only update to their reviewed registry pin.
+ * @param {string} cliPath
+ * @param {any} installedPlugin
+ * @param {string | null | undefined} desiredRevision
+ * @param {NodeJS.ProcessEnv} env
+ */
+async function updatePluginToDesiredRevision(cliPath, installedPlugin, desiredRevision, env) {
+  const id = installedPlugin.id;
+  const identity = installedPlugin.installation?.identity;
+  const currentRev = getInstalledRevision(installedPlugin);
+
+  if (identity?.registry) {
+    const checkRes = await runCmd(cliPath, ["plugin", "update", id, "--check", "--json"], {
+      env,
+      timeoutMs: 60_000,
+    });
+    const parsed = JSON.parse(checkRes.stdout);
+    const entry = Array.isArray(parsed) ? parsed[0] : parsed;
+    if (!hasPluginUpdateAvailable(entry)) {
+      return `Already at latest reviewed registry pin (${shortRev(currentRev)})`;
+    }
+    const targetRev = extractTargetRevision(entry);
+    await runCmd(cliPath, ["plugin", "update", id, "--yes", "--json"], {
+      env,
+      timeoutMs: 180_000,
+    });
+    return `Updated registry plugin ${shortRev(currentRev)} -> ${shortRev(targetRev || desiredRevision)}`;
+  }
+
+  if (identity?.kind === "git" && desiredRevision) {
+    await runCmd(cliPath, ["plugin", "update", id, "--ref", desiredRevision, "--yes", "--json"], {
+      env,
+      timeoutMs: 180_000,
+    });
+    return `Updated git plugin ${shortRev(currentRev)} -> ${shortRev(desiredRevision)}`;
+  }
+
+  if (identity?.kind === "npm" && desiredRevision) {
+    await runCmd(
+      cliPath,
+      ["plugin", "update", id, "--version", desiredRevision, "--yes", "--json"],
+      { env, timeoutMs: 180_000 },
+    );
+    return `Updated npm plugin ${shortRev(currentRev)} -> ${shortRev(desiredRevision)}`;
+  }
+
+  await runCmd(cliPath, ["plugin", "update", id, "--yes", "--json"], {
+    env,
+    timeoutMs: 180_000,
+  });
+  return `Updated plugin ${shortRev(currentRev)} -> ${shortRev(desiredRevision)}`;
+}
+
+/**
  * Apply manifest plugins and whitelisted settings to this host.
  * @param {object} [rawOpts]
- * @param {{ pullFirst?: boolean }} [applyOpts]
+ * @param {{ pullFirst?: boolean; detachedSelfUpdate?: boolean }} [applyOpts]
  */
 export async function applySync(rawOpts = {}, applyOpts = {}) {
   const opts = resolveRuntimeOptions(rawOpts);
   const env = buildEnrichedEnv(opts.homeDir);
+  const detachedSelfUpdate = applyOpts.detachedSelfUpdate !== false;
   const steps = [];
 
   if (applyOpts.pullFirst) {
@@ -1263,9 +1447,16 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
   steps.push({ step: "backup", ok: true, detail: `Backup created: ${backupId}` });
 
   const touchedPlugins = new Set();
+  const selfId = manifest.selfPluginId || DEFAULT_SELF_PLUGIN_ID;
+  const installedById = new Map(installedBefore.map((p) => [p.id, p]));
+  let pendingSelfUpdateItem = null;
 
-  // 1. Apply plugin install / enable / disable / migrate-to-git
+  // 1. Apply plugin install / enable / disable / migrate-to-git / update (defer self-update to the end)
   for (const item of pendingPlugins) {
+    if (item.id === selfId && item.action === "update") {
+      pendingSelfUpdateItem = item;
+      continue;
+    }
     if (item.action === "install") {
       if (!item.installSpec) {
         throw new Error(`Missing installSpec for plugin ${item.id}`);
@@ -1306,6 +1497,18 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
       logInfo(`Disabling plugin ${item.id}`);
       await runCmd(cliPath, ["plugin", "disable", item.id], { env, timeoutMs: 60_000 });
       steps.push({ step: `disable:${item.id}`, ok: true, detail: item.detail });
+    } else if (item.action === "update") {
+      const currentPlugin = installedById.get(item.id);
+      if (currentPlugin) {
+        logInfo(`Updating plugin ${item.id} to ${shortRev(item.desiredRevision)}`);
+        const detail = await updatePluginToDesiredRevision(
+          cliPath,
+          currentPlugin,
+          item.desiredRevision,
+          env,
+        );
+        steps.push({ step: `update:${item.id}`, ok: true, detail });
+      }
     }
   }
 
@@ -1331,11 +1534,49 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
   // 3. Reload plugins whose settings changed
   const reloadedPlugins = [];
   for (const pluginId of [...touchedPlugins].sort()) {
-    if (pluginId === (manifest.selfPluginId || DEFAULT_SELF_PLUGIN_ID)) continue;
+    if (pluginId === selfId) continue;
     logInfo(`Reloading plugin ${pluginId}`);
     await runCmd(cliPath, ["plugin", "reload", pluginId], { env, timeoutMs: 60_000 });
     reloadedPlugins.push(pluginId);
     steps.push({ step: `reload:${pluginId}`, ok: true, detail: "Reloaded after settings update" });
+  }
+
+  // 4. Handle self plugin (paseo-fleet-sync) revision update last
+  if (pendingSelfUpdateItem) {
+    const desiredSelfRev = pendingSelfUpdateItem.desiredRevision || null;
+    if (detachedSelfUpdate) {
+      const installedNow = await listInstalledPlugins(cliPath, env);
+      await recordSyncBaseline(opts, initial.host.paseoHome, env, manifest, installedNow, {
+        overrideSelfRevision: desiredSelfRev,
+        pendingSelfRevision: desiredSelfRev,
+      });
+      logInfo(`Scheduling detached self-update for ${selfId} -> ${shortRev(desiredSelfRev)}`);
+      scheduleDetachedSelfUpdate(cliPath, selfId, env, desiredSelfRev);
+      steps.push({
+        step: `update:${selfId}`,
+        ok: true,
+        detail: `Scheduled detached self-update to ${shortRev(desiredSelfRev)}`,
+      });
+      const finalInspect = await inspectHost(rawOpts, false);
+      return {
+        ok: true,
+        backupId,
+        steps,
+        reloadedPlugins,
+        inspect: finalInspect,
+      };
+    }
+
+    const currentSelf = installedById.get(selfId);
+    if (currentSelf) {
+      const detail = await updatePluginToDesiredRevision(
+        cliPath,
+        currentSelf,
+        desiredSelfRev,
+        env,
+      );
+      steps.push({ step: `update:${selfId}`, ok: true, detail });
+    }
   }
 
   const installedAfter = await listInstalledPlugins(cliPath, env);
@@ -1519,13 +1760,21 @@ export async function exportAndPush(rawOpts = {}, exportOpts = {}) {
   const enabledEntries = [];
   const disabledSet = new Set(existingManifest.plugins?.disabled ?? []);
   const enabledIdSet = new Set();
+  let selfRevision = null;
 
   for (const plugin of [...installed].sort((a, b) => a.id.localeCompare(b.id))) {
-    if (plugin.id === selfId) continue;
+    if (plugin.id === selfId) {
+      if (opts.syncPluginRevisions) {
+        selfRevision = getInstalledRevision(plugin);
+      }
+      continue;
+    }
     if (plugin.enabled) {
       enabledIdSet.add(plugin.id);
       disabledSet.delete(plugin.id);
-      enabledEntries.push(await deriveInstallSpec(plugin, prevEnabledById, env));
+      const spec = await deriveInstallSpec(plugin, prevEnabledById, env);
+      const rev = opts.syncPluginRevisions ? getInstalledRevision(plugin) : null;
+      enabledEntries.push(rev ? { ...spec, revision: rev } : spec);
     } else {
       disabledSet.add(plugin.id);
     }
@@ -1540,6 +1789,7 @@ export async function exportAndPush(rawOpts = {}, exportOpts = {}) {
     updatedAt: existingManifest.updatedAt || new Date().toISOString(),
     updatedBy: existingManifest.updatedBy || initial.host.hostname,
     selfPluginId: selfId,
+    ...(selfRevision ? { selfRevision } : {}),
     plugins: {
       enabled: enabledEntries,
       disabled: disabledEntries,
@@ -1891,13 +2141,14 @@ export function decideMutualSyncAction(input) {
 /**
  * Run one smart mutual-sync cycle (safe 3-way baseline pull/apply or export/push).
  * @param {object} [rawOpts]
- * @param {{ allowPullApply?: boolean; allowExportPush?: boolean; reason?: string }} [cycleOpts]
+ * @param {{ allowPullApply?: boolean; allowExportPush?: boolean; detachedSelfUpdate?: boolean; reason?: string }} [cycleOpts]
  */
 export async function runMutualSyncCycle(rawOpts = {}, cycleOpts = {}) {
   const opts = resolveRuntimeOptions(rawOpts);
   const env = buildEnrichedEnv(opts.homeDir);
   const allowPullApply = cycleOpts.allowPullApply !== false;
   const allowExportPush = cycleOpts.allowExportPush !== false;
+  const detachedSelfUpdate = cycleOpts.detachedSelfUpdate !== false;
   const steps = [];
 
   try {
@@ -1980,7 +2231,18 @@ export async function runMutualSyncCycle(rawOpts = {}, cycleOpts = {}) {
     const evalState = evaluateLocalBaseline(opts.stateDir, manifest, installed, {
       paseoHome: initial.host.paseoHome,
       homeDir: opts.homeDir,
+      syncPluginRevisions: opts.syncPluginRevisions,
     });
+
+    const selfId = manifest.selfPluginId || DEFAULT_SELF_PLUGIN_ID;
+    const currentSelf = installed.find((p) => p.id === selfId);
+    const currentSelfRev = getInstalledRevision(currentSelf);
+    const pendingSelfRetry = Boolean(
+      opts.syncPluginRevisions &&
+        evalState.syncState.pendingSelfRevision &&
+        manifest.selfRevision === evalState.syncState.pendingSelfRevision &&
+        currentSelfRev !== evalState.syncState.pendingSelfRevision,
+    );
 
     const decision = decideMutualSyncAction({
       hasBaseline: evalState.hasBaseline,
@@ -1990,11 +2252,13 @@ export async function runMutualSyncCycle(rawOpts = {}, cycleOpts = {}) {
       pendingChangesCount: initial.pendingChangesCount,
       baselineCommitMatchesHead:
         !fullHead || !evalState.syncState.baseline?.commit || evalState.syncState.baseline.commit === fullHead,
-      resumingInterruptedApply: Boolean(
-        evalState.syncState.pendingApplyCommit &&
-          fullHead &&
-          evalState.syncState.pendingApplyCommit === fullHead,
-      ),
+      resumingInterruptedApply:
+        pendingSelfRetry ||
+        Boolean(
+          evalState.syncState.pendingApplyCommit &&
+            fullHead &&
+            evalState.syncState.pendingApplyCommit === fullHead,
+        ),
       allowPullApply,
       allowExportPush,
     });
@@ -2071,7 +2335,10 @@ export async function runMutualSyncCycle(rawOpts = {}, cycleOpts = {}) {
 
     if (decision.action === "pull-apply") {
       logInfo(`Auto pull & apply on ${initial.host.hostname}: ${decision.reason}`);
-      const applyRes = await applySync(rawOpts, { pullFirst: Boolean(decision.pullFirst) });
+      const applyRes = await applySync(rawOpts, {
+        pullFirst: Boolean(decision.pullFirst),
+        detachedSelfUpdate,
+      });
       steps.push(...applyRes.steps);
       const msg =
         applyRes.reloadedPlugins.length > 0
@@ -2177,18 +2444,24 @@ export function hasPluginUpdateAvailable(entry) {
  * @param {string} cliPath
  * @param {string} selfId
  * @param {NodeJS.ProcessEnv} env
+ * @param {string | null} [targetRef]
  */
-function scheduleDetachedSelfUpdate(cliPath, selfId, env) {
+function scheduleDetachedSelfUpdate(cliPath, selfId, env, targetRef = null) {
+  const args = ["plugin", "update", selfId];
+  if (targetRef) {
+    args.push("--ref", targetRef);
+  }
+  args.push("--yes");
   const script = [
     'const { spawn } = require("node:child_process");',
     "const cli = process.argv[1];",
-    "const id = process.argv[2];",
+    "const args = JSON.parse(process.argv[2]);",
     "setTimeout(() => {",
-    '  const child = spawn(cli, ["plugin", "update", id, "--yes"], { stdio: "ignore" });',
+    '  const child = spawn(cli, args, { stdio: "ignore" });',
     "  child.unref();",
     "}, 1000);",
   ].join("\n");
-  const launcher = spawn(process.execPath, ["-e", script, cliPath, selfId], {
+  const launcher = spawn(process.execPath, ["-e", script, cliPath, JSON.stringify(args)], {
     detached: true,
     stdio: "ignore",
     env,
