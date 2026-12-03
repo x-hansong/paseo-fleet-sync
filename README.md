@@ -1,20 +1,27 @@
 # Paseo Fleet Sync (`paseo-fleet-sync`)
 
-Synchronize Paseo enabled/disabled plugins and whitelisted plugin settings across multiple hosts via a private Git repository.
+Synchronize Paseo enabled/disabled plugins and whitelisted plugin settings mutually across multiple hosts via a private Git repository.
 
 Works both as a **native Paseo plugin** (desktop / web / mobile with host picker) and as a **zero-dependency standalone CLI** (`node server/cli.mjs`) for bootstrapping or emergency recovery.
 
 ## Features
 
-- **Plugin convergence (no version pinning)**:
+- **Automatic mutual multi-host sync (3-way baseline)**:
+  - Runs 30 seconds after daemon startup and on a configurable interval (`5` / `15` / `30` / `60` minutes, independently toggleable for **Auto Pull & Apply** and **Auto Export & Push**).
+  - Tracks a deterministic SHA-256 baseline snapshot per host (`~/.local/state/paseo-fleet-sync/sync-state.json`):
+    - **Only remote changed** → fast-forward pulls, backs up, applies changes, and reloads affected plugins.
+    - **Only local changed** → exports local plugin/settings changes, commits (with automatic fallback git identity if unset), and pushes so every peer host receives them automatically.
+    - **Both changed concurrently** → pauses auto-sync and surfaces a conflict banner with one-click **Keep Remote** or **Keep Local (Force Export & Push)** resolution.
+    - **Push failure rollback** → resets the staging repo cleanly to `HEAD` on auto-push network errors so the working tree never diverges.
+- **Plugin convergence & manual updates**:
   - Ensures every plugin in `manifest.plugins.enabled` is installed and enabled (and migrates local directory installs to Git when declared as `github:` / `git:`).
   - Ensures every plugin in `manifest.plugins.disabled` is disabled if present (and never installs missing disabled plugins).
-  - Always excludes `paseo-fleet-sync` itself.
+  - Includes a manual **Update All Plugins** action (`fleet.updatePlugins` / `update-plugins`) that updates all enabled managed plugins and safely schedules detached self-updates for `paseo-fleet-sync`.
 - **Settings sync**:
   - Syncs `$PASEO_HOME/plugin-settings/<plugin-id>/*.json` for enabled plugins with canonical JSON diffing and explicit `excludePlugins` / `excludeFiles` filters.
   - Syncs external plugin configs (such as `~/.config/paseo/prompt-manager.json`) with `{{HOME}}` templating.
 - **Safety first**:
-  - Blocks apply if `paseo --version` differs from the running daemon's `daemonVersion`.
+  - Blocks apply and plugin updates if `paseo --version` differs from the running daemon's `daemonVersion`.
   - Refuses to pull over a dirty working tree (`git pull --ff-only`).
   - Creates a local backup snapshot before every apply and supports one-click restore.
   - Only reloads plugins whose settings actually changed.
@@ -23,9 +30,11 @@ Works both as a **native Paseo plugin** (desktop / web / mobile with host picker
 
 ```bash
 node server/cli.mjs inspect [--fetch]
+node server/cli.mjs sync [--no-pull] [--no-push]
 node server/cli.mjs pull
-node server/cli.mjs apply --pull
-node server/cli.mjs export
+node server/cli.mjs apply [--pull]
+node server/cli.mjs export [--no-push] [--force] [-m "<message>"]
+node server/cli.mjs update-plugins [--check] [--no-self]
 node server/cli.mjs backups
 node server/cli.mjs restore <backupId>
 ```

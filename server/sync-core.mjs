@@ -1,4 +1,5 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -715,6 +716,241 @@ export function computeDiffPlans(manifest, installedPlugins, ctx) {
 }
 
 /**
+ * Compute a deterministic SHA-256 snapshot of the host's syncable plugin list & whitelisted settings.
+ * Used as the 3-way baseline for safe mutual multi-host sync without echo loops or silent clobbering.
+ * @param {any} manifest
+ * @param {any[]} installedPlugins
+ * @param {{ paseoHome: string; homeDir: string }} ctx
+ */
+export function computeLocalSnapshot(manifest, installedPlugins, ctx) {
+  const selfId = manifest.selfPluginId || DEFAULT_SELF_PLUGIN_ID;
+  const enabledIds = [];
+  const disabledSet = new Set(manifest.plugins?.disabled ?? []);
+  const enabledIdSet = new Set();
+
+  for (const plugin of [...installedPlugins].sort((a, b) => a.id.localeCompare(b.id))) {
+    if (!plugin?.id || plugin.id === selfId) continue;
+    if (plugin.enabled) {
+      enabledIds.push(plugin.id);
+      enabledIdSet.add(plugin.id);
+      disabledSet.delete(plugin.id);
+    } else {
+      disabledSet.add(plugin.id);
+    }
+  }
+
+  const disabledIds = [...disabledSet]
+    .filter((id) => id && id !== selfId && !enabledIdSet.has(id))
+    .sort();
+
+  const excludePlugins = new Set([
+    selfId,
+    ...(manifest.settings?.pluginSettings?.excludePlugins ?? []),
+  ]);
+  const excludeFiles = new Set(manifest.settings?.pluginSettings?.excludeFiles ?? []);
+
+  /** @type {Record<string, string>} */
+  const files = {};
+  const localPluginSettingsRoot = path.join(ctx.paseoHome, "plugin-settings");
+
+  for (const pluginId of enabledIds) {
+    if (excludePlugins.has(pluginId)) continue;
+    const localDir = path.join(localPluginSettingsRoot, pluginId);
+    for (const rel of walkFilesRel(localDir)) {
+      const fullRel = `${pluginId}/${rel}`;
+      if (excludeFiles.has(fullRel)) continue;
+      const srcFile = path.join(localDir, rel);
+      const canonical = canonicalizeContent(fs.readFileSync(srcFile, "utf8"), srcFile);
+      files[`settings/plugin-settings/${fullRel}`] = createHash("sha256")
+        .update(canonical, "utf8")
+        .digest("hex");
+    }
+  }
+
+  for (const ext of manifest.settings?.externalFiles ?? []) {
+    if (!ext?.repoPath || !ext?.targetPath) continue;
+    const localFile = expandHome(ext.targetPath, ctx.homeDir);
+    if (!fs.existsSync(localFile)) continue;
+    let raw = fs.readFileSync(localFile, "utf8");
+    if (ext.templateHome) {
+      raw = raw.replaceAll(ctx.homeDir, "{{HOME}}");
+    }
+    const canonical = canonicalizeContent(raw, ext.repoPath);
+    files[ext.repoPath] = createHash("sha256").update(canonical, "utf8").digest("hex");
+  }
+
+  const snapshot = sortJsonDeep({
+    plugins: {
+      enabled: enabledIds,
+      disabled: disabledIds,
+    },
+    files,
+  });
+  const hash = createHash("sha256").update(JSON.stringify(snapshot), "utf8").digest("hex");
+  return { hash, snapshot };
+}
+
+/**
+ * Read persisted local sync state (baseline snapshot + last auto-sync metadata).
+ * @param {string} stateDir
+ */
+export function readSyncState(stateDir) {
+  const file = path.join(stateDir, "sync-state.json");
+  if (!fs.existsSync(file)) {
+    return {
+      version: 1,
+      baseline: null,
+      pendingApplyCommit: null,
+      lastRunAt: null,
+      lastOutcome: "idle",
+      lastMessage: null,
+      lastCommit: null,
+    };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    return {
+      version: 1,
+      baseline: parsed.baseline ?? null,
+      pendingApplyCommit: typeof parsed.pendingApplyCommit === "string" ? parsed.pendingApplyCommit : null,
+      lastRunAt: typeof parsed.lastRunAt === "string" ? parsed.lastRunAt : null,
+      lastOutcome: typeof parsed.lastOutcome === "string" ? parsed.lastOutcome : "idle",
+      lastMessage: typeof parsed.lastMessage === "string" ? parsed.lastMessage : null,
+      lastCommit: typeof parsed.lastCommit === "string" ? parsed.lastCommit : null,
+    };
+  } catch {
+    return {
+      version: 1,
+      baseline: null,
+      pendingApplyCommit: null,
+      lastRunAt: null,
+      lastOutcome: "idle",
+      lastMessage: null,
+      lastCommit: null,
+    };
+  }
+}
+
+/**
+ * Persist local sync state atomically.
+ * @param {string} stateDir
+ * @param {ReturnType<typeof readSyncState>} state
+ */
+export function writeSyncState(stateDir, state) {
+  const file = path.join(stateDir, "sync-state.json");
+  writeFileAtomic(file, JSON.stringify(state, null, 2) + "\n");
+}
+
+/**
+ * @param {string} repoPath
+ * @param {NodeJS.ProcessEnv} env
+ */
+async function getFullHeadCommit(repoPath, env) {
+  try {
+    const res = await runCmd("git", ["-C", repoPath, "rev-parse", "HEAD"], {
+      env,
+      timeoutMs: 10_000,
+    });
+    return res.stdout.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * @param {string} repoPath
+ * @param {string} hostname
+ * @param {NodeJS.ProcessEnv} env
+ */
+async function getGitIdentityArgs(repoPath, hostname, env) {
+  const args = [];
+  let hasName = false;
+  let hasEmail = false;
+  try {
+    const res = await runCmd("git", ["-C", repoPath, "config", "--get", "user.name"], {
+      env,
+      timeoutMs: 5_000,
+    });
+    hasName = Boolean(res.stdout.trim());
+  } catch {
+    hasName = false;
+  }
+  try {
+    const res = await runCmd("git", ["-C", repoPath, "config", "--get", "user.email"], {
+      env,
+      timeoutMs: 5_000,
+    });
+    hasEmail = Boolean(res.stdout.trim());
+  } catch {
+    hasEmail = false;
+  }
+  const safeHost = (hostname || os.hostname() || "paseo-host").replace(/[^A-Za-z0-9._-]/g, "-");
+  if (!hasName) {
+    args.push("-c", `user.name=${safeHost}`);
+  }
+  if (!hasEmail) {
+    args.push("-c", `user.email=${safeHost}@paseo-fleet-sync.local`);
+  }
+  return args;
+}
+
+/**
+ * Record the current host state as the last synced baseline in sync-state.json.
+ * @param {{ stateDir: string; repoPath: string; homeDir: string }} opts
+ * @param {string} paseoHome
+ * @param {NodeJS.ProcessEnv} env
+ * @param {any} manifest
+ * @param {any[]} installedPlugins
+ * @param {{ lastOutcome?: string; lastMessage?: string | null; lastRunAt?: string }} [meta]
+ */
+async function recordSyncBaseline(opts, paseoHome, env, manifest, installedPlugins, meta = {}) {
+  const fullCommit = await getFullHeadCommit(opts.repoPath, env);
+  const shortCommit = fullCommit ? fullCommit.slice(0, 7) : null;
+  const { hash } = computeLocalSnapshot(manifest, installedPlugins, {
+    paseoHome,
+    homeDir: opts.homeDir,
+  });
+  const prev = readSyncState(opts.stateDir);
+  const now = new Date().toISOString();
+  const next = {
+    ...prev,
+    baseline: {
+      commit: fullCommit,
+      shortCommit,
+      snapshotHash: hash,
+      recordedAt: now,
+    },
+    pendingApplyCommit: null,
+    lastRunAt: meta.lastRunAt ?? prev.lastRunAt,
+    lastOutcome: meta.lastOutcome ?? prev.lastOutcome,
+    lastMessage: meta.lastMessage !== undefined ? meta.lastMessage : prev.lastMessage,
+    lastCommit: shortCommit ?? prev.lastCommit,
+  };
+  writeSyncState(opts.stateDir, next);
+  return next;
+}
+
+/**
+ * Inspect whether local plugins/settings changed since the last synced baseline.
+ * @param {string} stateDir
+ * @param {any} manifest
+ * @param {any[]} installedPlugins
+ * @param {{ paseoHome: string; homeDir: string }} ctx
+ */
+export function evaluateLocalBaseline(stateDir, manifest, installedPlugins, ctx) {
+  const syncState = readSyncState(stateDir);
+  const current = computeLocalSnapshot(manifest, installedPlugins, ctx);
+  const hasBaseline = Boolean(syncState.baseline?.snapshotHash);
+  const localChanged = hasBaseline ? current.hash !== syncState.baseline.snapshotHash : false;
+  return {
+    syncState,
+    current,
+    hasBaseline,
+    localChanged,
+  };
+}
+
+/**
  * Inspect current host, config repo, and pending sync diff.
  * @param {object} [rawOpts]
  * @param {boolean} [fetchRemote]
@@ -725,11 +961,13 @@ export async function inspectHost(rawOpts = {}, fetchRemote = false) {
 
   const host = await checkHostHealth(opts.cliPath, env, opts.homeDir, opts.paseoHome);
   const repo = await inspectRepo(opts.repoPath, opts.repoUrl, env, fetchRemote);
+  const syncState = readSyncState(opts.stateDir);
 
   let plugins = [];
   let settings = [];
   let extraInstalledPlugins = [];
   let blockReason = null;
+  let localChangesDetected = false;
 
   if (host.error) {
     blockReason = host.error;
@@ -753,6 +991,11 @@ export async function inspectHost(rawOpts = {}, fetchRemote = false) {
       plugins = computed.pluginPlan;
       settings = computed.settingsPlan;
       extraInstalledPlugins = computed.extraInstalledPlugins;
+      const baselineEval = evaluateLocalBaseline(opts.stateDir, manifest, installed, {
+        paseoHome: host.paseoHome,
+        homeDir: opts.homeDir,
+      });
+      localChangesDetected = baselineEval.localChanged;
     } catch (err) {
       blockReason = err instanceof Error ? err.message : String(err);
     }
@@ -772,6 +1015,20 @@ export async function inspectHost(rawOpts = {}, fetchRemote = false) {
     pendingChangesCount,
     canApply: blockReason === null,
     blockReason,
+    autoSync: {
+      enabled: false,
+      autoPullApply: true,
+      autoExportPush: true,
+      intervalMinutes: 15,
+      running: false,
+      lastRunAt: syncState.lastRunAt,
+      nextRunAt: null,
+      lastOutcome: syncState.lastOutcome,
+      lastMessage: syncState.lastMessage,
+      lastCommit: syncState.lastCommit,
+      baselineCommit: syncState.baseline?.shortCommit ?? null,
+      localChangesDetected,
+    },
   };
 }
 
@@ -963,14 +1220,26 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
   const pendingSettings = initial.settings.filter((s) => s.action !== "ok");
 
   if (pendingPlugins.length === 0 && pendingSettings.length === 0) {
+    await recordSyncBaseline(opts, initial.host.paseoHome, env, manifest, installedBefore);
+    const refreshed = await inspectHost(rawOpts, false);
     steps.push({ step: "noop", ok: true, detail: "Host is already in sync with repository" });
     return {
       ok: true,
       backupId: null,
       steps,
       reloadedPlugins: [],
-      inspect: initial,
+      inspect: refreshed,
     };
+  }
+
+  // Record pending apply commit so an interrupted apply can safely resume on next auto-sync tick.
+  const targetApplyCommit = await getFullHeadCommit(opts.repoPath, env);
+  if (targetApplyCommit) {
+    const prevState = readSyncState(opts.stateDir);
+    writeSyncState(opts.stateDir, {
+      ...prevState,
+      pendingApplyCommit: targetApplyCommit,
+    });
   }
 
   // Gather files that may be modified or temporarily removed (during migrate-to-git).
@@ -1069,6 +1338,8 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
     steps.push({ step: `reload:${pluginId}`, ok: true, detail: "Reloaded after settings update" });
   }
 
+  const installedAfter = await listInstalledPlugins(cliPath, env);
+  await recordSyncBaseline(opts, initial.host.paseoHome, env, manifest, installedAfter);
   const finalInspect = await inspectHost(rawOpts, false);
   return {
     ok: true,
@@ -1158,13 +1429,16 @@ async function deriveInstallSpec(plugin, prevById, env) {
  * Export current host's enabled/disabled plugins & whitelisted settings to the config repo,
  * optionally committing and pushing.
  * @param {object} [rawOpts]
- * @param {{ push?: boolean; commitMessage?: string }} [exportOpts]
+ * @param {{ push?: boolean; commitMessage?: string; force?: boolean; rollbackOnPushFailure?: boolean }} [exportOpts]
  */
 export async function exportAndPush(rawOpts = {}, exportOpts = {}) {
   const opts = resolveRuntimeOptions(rawOpts);
   const env = buildEnrichedEnv(opts.homeDir);
+  const doPush = exportOpts.push !== false;
+  const force = Boolean(exportOpts.force);
+  const rollbackOnPushFailure = Boolean(exportOpts.rollbackOnPushFailure);
 
-  const initial = await inspectHost(rawOpts, false);
+  const initial = await inspectHost(rawOpts, doPush);
   if (initial.host.error || !initial.host.cliPath) {
     throw new Error(initial.host.error || "Paseo CLI is unavailable");
   }
@@ -1174,10 +1448,47 @@ export async function exportAndPush(rawOpts = {}, exportOpts = {}) {
     );
   }
 
+  // Guard against silently clobbering newer remote commits pushed by another host.
+  if (doPush && initial.repo.behind > 0) {
+    if (!force) {
+      let remoteAuthor = "";
+      try {
+        const showRes = await runCmd(
+          "git",
+          ["-C", opts.repoPath, "show", "@{upstream}:manifest.json"],
+          { env, timeoutMs: 10_000 },
+        );
+        const remoteManifest = JSON.parse(showRes.stdout);
+        if (typeof remoteManifest.updatedBy === "string" && remoteManifest.updatedBy) {
+          remoteAuthor = ` (latest by ${remoteManifest.updatedBy})`;
+        }
+      } catch {
+        // Ignore if upstream manifest cannot be read.
+      }
+      throw new Error(
+        `Remote has ${initial.repo.behind} newer commit(s)${remoteAuthor}. Pull & Apply first to avoid overwriting another host's changes, or use Force Export & Push to overwrite remote.`,
+      );
+    }
+    if (initial.repo.dirty) {
+      throw new Error(
+        `Sync config repository has uncommitted local changes at ${opts.repoPath}. Clean it before force exporting.`,
+      );
+    }
+    if (initial.repo.ahead > 0) {
+      throw new Error(
+        `Sync config repository has diverged (ahead ${initial.repo.ahead}, behind ${initial.repo.behind}). Resolve Git history manually in ${opts.repoPath}.`,
+      );
+    }
+    logInfo(`Force export: fast-forwarding ${opts.repoPath} before writing local state`);
+    await runCmd("git", ["-C", opts.repoPath, "pull", "--ff-only"], { env, timeoutMs: 60_000 });
+  }
+
+  const headBefore = await getFullHeadCommit(opts.repoPath, env);
   const cliPath = initial.host.cliPath;
   const installed = await listInstalledPlugins(cliPath, env);
 
-  const existingManifest = initial.repo.hasManifest
+  const hasManifestNow = fs.existsSync(path.join(opts.repoPath, "manifest.json"));
+  const existingManifest = hasManifestNow
     ? readManifest(opts.repoPath)
     : {
         schemaVersion: 1,
@@ -1319,14 +1630,23 @@ export async function exportAndPush(rawOpts = {}, exportOpts = {}) {
     .filter(Boolean);
 
   if (changedFiles.length === 0) {
+    let pushedPending = false;
+    if (doPush && initial.repo.ahead > 0) {
+      logInfo(`Pushing ${initial.repo.ahead} pending local commit(s) from ${opts.repoPath}`);
+      await runCmd("git", ["-C", opts.repoPath, "push"], { env, timeoutMs: 60_000 });
+      pushedPending = true;
+    }
+    await recordSyncBaseline(opts, initial.host.paseoHome, env, nextManifestCore, installed);
     const inspectAfter = await inspectHost(rawOpts, false);
     return {
       ok: true,
       changedFiles: [],
       committed: false,
-      pushed: false,
+      pushed: pushedPending,
       commitHash: inspectAfter.repo.headCommit,
-      message: "No changes to export; repository already matches this host.",
+      message: pushedPending
+        ? `Pushed ${initial.repo.ahead} pending commit(s) to remote (${inspectAfter.repo.headCommit}).`
+        : "No changes to export; repository already matches this host.",
       inspect: inspectAfter,
     };
   }
@@ -1336,13 +1656,13 @@ export async function exportAndPush(rawOpts = {}, exportOpts = {}) {
   nextManifestCore.updatedBy = initial.host.hostname;
   writeFileAtomic(manifestPath, JSON.stringify(nextManifestCore, null, 2) + "\n");
 
-  const doPush = exportOpts.push !== false;
   const commitMsg =
     (exportOpts.commitMessage || "").trim() ||
     `sync(${initial.host.hostname}): update plugins and settings`;
 
+  const identityArgs = await getGitIdentityArgs(opts.repoPath, initial.host.hostname, env);
   await runCmd("git", ["-C", opts.repoPath, "add", "-A"], { env, timeoutMs: 15_000 });
-  await runCmd("git", ["-C", opts.repoPath, "commit", "-m", commitMsg], {
+  await runCmd("git", ["-C", opts.repoPath, ...identityArgs, "commit", "-m", commitMsg], {
     env,
     timeoutMs: 15_000,
   });
@@ -1356,11 +1676,31 @@ export async function exportAndPush(rawOpts = {}, exportOpts = {}) {
 
   let pushed = false;
   if (doPush) {
-    logInfo(`Pushing ${commitHash} from ${opts.repoPath}`);
-    await runCmd("git", ["-C", opts.repoPath, "push"], { env, timeoutMs: 60_000 });
-    pushed = true;
+    try {
+      logInfo(`Pushing ${commitHash} from ${opts.repoPath}`);
+      await runCmd("git", ["-C", opts.repoPath, "push"], { env, timeoutMs: 60_000 });
+      pushed = true;
+    } catch (err) {
+      if (rollbackOnPushFailure && headBefore) {
+        logInfo(`Push failed during auto-export; resetting staging repo cleanly to ${headBefore.slice(0, 7)}`);
+        try {
+          await runCmd("git", ["-C", opts.repoPath, "reset", "--hard", headBefore], {
+            env,
+            timeoutMs: 15_000,
+          });
+          await runCmd("git", ["-C", opts.repoPath, "clean", "-fd"], {
+            env,
+            timeoutMs: 15_000,
+          });
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+      throw err;
+    }
   }
 
+  await recordSyncBaseline(opts, initial.host.paseoHome, env, nextManifestCore, installed);
   const inspectAfter = await inspectHost(rawOpts, false);
   return {
     ok: true,
@@ -1452,6 +1792,16 @@ export async function restoreBackup(backupId, rawOpts = {}) {
     }
   }
 
+  if (fs.existsSync(path.join(opts.repoPath, "manifest.json"))) {
+    try {
+      const manifest = readManifest(opts.repoPath);
+      const installedAfter = await listInstalledPlugins(host.cliPath, env);
+      await recordSyncBaseline(opts, host.paseoHome, env, manifest, installedAfter);
+    } catch {
+      // Do not fail restore if baseline update fails.
+    }
+  }
+
   const inspectAfter = await inspectHost(rawOpts, false);
   return {
     ok: true,
@@ -1459,6 +1809,581 @@ export async function restoreBackup(backupId, rawOpts = {}) {
     restoredFiles,
     restoredPlugins,
     reloadedPlugins,
+    inspect: inspectAfter,
+  };
+}
+
+/**
+ * Persist auto-sync run outcome metadata without clobbering the saved baseline.
+ * @param {string} stateDir
+ * @param {{ outcome: string; message: string; commit?: string | null }} info
+ */
+function recordAutoSyncOutcome(stateDir, info) {
+  const prev = readSyncState(stateDir);
+  writeSyncState(stateDir, {
+    ...prev,
+    lastRunAt: new Date().toISOString(),
+    lastOutcome: info.outcome,
+    lastMessage: info.message,
+    lastCommit: info.commit !== undefined ? info.commit : prev.lastCommit,
+  });
+}
+
+/**
+ * Pure 3-way mutual sync decision helper (exported for deterministic unit testing).
+ * @param {{
+ *   hasBaseline: boolean;
+ *   localChanged: boolean;
+ *   remoteChanged: boolean;
+ *   localRepoAhead: boolean;
+ *   pendingChangesCount: number;
+ *   baselineCommitMatchesHead: boolean;
+ *   resumingInterruptedApply: boolean;
+ *   allowPullApply: boolean;
+ *   allowExportPush: boolean;
+ * }} input
+ */
+export function decideMutualSyncAction(input) {
+  if (input.resumingInterruptedApply) {
+    return input.allowPullApply
+      ? { action: "pull-apply", pullFirst: input.remoteChanged, reason: "Resuming interrupted apply" }
+      : { action: "skip", reason: "Interrupted apply pending, but auto-pull is disabled" };
+  }
+
+  if (!input.hasBaseline) {
+    if (input.remoteChanged || input.pendingChangesCount > 0) {
+      return input.allowPullApply
+        ? { action: "pull-apply", pullFirst: input.remoteChanged, reason: "Initial convergence from repository" }
+        : { action: "skip", reason: "Initial sync needed, but auto-pull is disabled" };
+    }
+    return { action: "seed-baseline", reason: "Initialized sync baseline (already in sync)" };
+  }
+
+  if (input.remoteChanged && input.localChanged) {
+    return {
+      action: "conflict",
+      reason:
+        "Both this host and remote changed since the last sync. Resolve with Pull & Apply (keep remote) or Force Export & Push (keep local).",
+    };
+  }
+
+  if (input.remoteChanged && !input.localChanged) {
+    return input.allowPullApply
+      ? { action: "pull-apply", pullFirst: true, reason: "Remote repository has newer commits" }
+      : { action: "skip", reason: "Remote has newer commits (auto-pull disabled)" };
+  }
+
+  if (!input.remoteChanged && (input.localChanged || input.localRepoAhead)) {
+    return input.allowExportPush
+      ? { action: "export-push", reason: "Local plugin or settings changes detected" }
+      : { action: "skip", reason: "Local changes detected (auto-export disabled)" };
+  }
+
+  if (!input.baselineCommitMatchesHead && input.pendingChangesCount > 0) {
+    return input.allowPullApply
+      ? { action: "pull-apply", pullFirst: false, reason: "Repository HEAD advanced ahead of host baseline" }
+      : { action: "skip", reason: "Repository HEAD has unapplied changes (auto-pull disabled)" };
+  }
+
+  return { action: "in-sync", reason: "Already in sync" };
+}
+
+/**
+ * Run one smart mutual-sync cycle (safe 3-way baseline pull/apply or export/push).
+ * @param {object} [rawOpts]
+ * @param {{ allowPullApply?: boolean; allowExportPush?: boolean; reason?: string }} [cycleOpts]
+ */
+export async function runMutualSyncCycle(rawOpts = {}, cycleOpts = {}) {
+  const opts = resolveRuntimeOptions(rawOpts);
+  const env = buildEnrichedEnv(opts.homeDir);
+  const allowPullApply = cycleOpts.allowPullApply !== false;
+  const allowExportPush = cycleOpts.allowExportPush !== false;
+  const steps = [];
+
+  try {
+    let initial = await inspectHost(rawOpts, true);
+
+    if (initial.host.error) {
+      recordAutoSyncOutcome(opts.stateDir, { outcome: "skipped", message: initial.host.error });
+      return {
+        ok: true,
+        outcome: "skipped",
+        message: initial.host.error,
+        commit: initial.repo.headCommit,
+        steps,
+        inspect: await inspectHost(rawOpts, false),
+      };
+    }
+
+    if (initial.host.versionMismatch) {
+      const msg = initial.blockReason || "CLI and daemon versions do not match";
+      recordAutoSyncOutcome(opts.stateDir, { outcome: "skipped", message: msg });
+      return {
+        ok: true,
+        outcome: "skipped",
+        message: msg,
+        commit: initial.repo.headCommit,
+        steps,
+        inspect: await inspectHost(rawOpts, false),
+      };
+    }
+
+    // Bootstrap missing repo automatically when repoUrl is configured and auto-pull is allowed.
+    if (!initial.repo.exists || !initial.repo.isGitRepo) {
+      if (allowPullApply && opts.repoUrl) {
+        const pullRes = await cloneOrPullRepo(rawOpts);
+        steps.push({ step: "git-clone", ok: true, detail: pullRes.message });
+        initial = pullRes.inspect;
+      } else {
+        const msg = initial.blockReason || "Sync repository not initialized";
+        recordAutoSyncOutcome(opts.stateDir, { outcome: "skipped", message: msg });
+        return {
+          ok: true,
+          outcome: "skipped",
+          message: msg,
+          commit: null,
+          steps,
+          inspect: await inspectHost(rawOpts, false),
+        };
+      }
+    }
+
+    if (initial.repo.dirty) {
+      const msg = `Skipped auto-sync: working tree has uncommitted changes (${initial.repo.dirtyFiles.length} file(s)).`;
+      recordAutoSyncOutcome(opts.stateDir, { outcome: "skipped", message: msg });
+      return {
+        ok: true,
+        outcome: "skipped",
+        message: msg,
+        commit: initial.repo.headCommit,
+        steps,
+        inspect: await inspectHost(rawOpts, false),
+      };
+    }
+
+    if (!initial.repo.hasManifest || !initial.host.cliPath) {
+      const msg = initial.blockReason || "manifest.json missing or CLI unavailable";
+      recordAutoSyncOutcome(opts.stateDir, { outcome: "skipped", message: msg });
+      return {
+        ok: true,
+        outcome: "skipped",
+        message: msg,
+        commit: initial.repo.headCommit,
+        steps,
+        inspect: await inspectHost(rawOpts, false),
+      };
+    }
+
+    const manifest = readManifest(opts.repoPath);
+    const installed = await listInstalledPlugins(initial.host.cliPath, env);
+    const fullHead = await getFullHeadCommit(opts.repoPath, env);
+    const evalState = evaluateLocalBaseline(opts.stateDir, manifest, installed, {
+      paseoHome: initial.host.paseoHome,
+      homeDir: opts.homeDir,
+    });
+
+    const decision = decideMutualSyncAction({
+      hasBaseline: evalState.hasBaseline,
+      localChanged: evalState.localChanged,
+      remoteChanged: initial.repo.behind > 0,
+      localRepoAhead: initial.repo.ahead > 0,
+      pendingChangesCount: initial.pendingChangesCount,
+      baselineCommitMatchesHead:
+        !fullHead || !evalState.syncState.baseline?.commit || evalState.syncState.baseline.commit === fullHead,
+      resumingInterruptedApply: Boolean(
+        evalState.syncState.pendingApplyCommit &&
+          fullHead &&
+          evalState.syncState.pendingApplyCommit === fullHead,
+      ),
+      allowPullApply,
+      allowExportPush,
+    });
+
+    if (decision.action === "seed-baseline") {
+      await recordSyncBaseline(opts, initial.host.paseoHome, env, manifest, installed, {
+        lastRunAt: new Date().toISOString(),
+        lastOutcome: "in-sync",
+        lastMessage: decision.reason,
+      });
+      steps.push({ step: "baseline", ok: true, detail: decision.reason });
+      const refreshed = await inspectHost(rawOpts, false);
+      return {
+        ok: true,
+        outcome: "in-sync",
+        message: decision.reason,
+        commit: refreshed.repo.headCommit,
+        steps,
+        inspect: refreshed,
+      };
+    }
+
+    if (decision.action === "in-sync") {
+      recordAutoSyncOutcome(opts.stateDir, {
+        outcome: "in-sync",
+        message: decision.reason,
+        commit: initial.repo.headCommit,
+      });
+      const refreshed = await inspectHost(rawOpts, false);
+      return {
+        ok: true,
+        outcome: "in-sync",
+        message: decision.reason,
+        commit: refreshed.repo.headCommit,
+        steps,
+        inspect: refreshed,
+      };
+    }
+
+    if (decision.action === "skip") {
+      recordAutoSyncOutcome(opts.stateDir, {
+        outcome: "skipped",
+        message: decision.reason,
+        commit: initial.repo.headCommit,
+      });
+      const refreshed = await inspectHost(rawOpts, false);
+      return {
+        ok: true,
+        outcome: "skipped",
+        message: decision.reason,
+        commit: refreshed.repo.headCommit,
+        steps,
+        inspect: refreshed,
+      };
+    }
+
+    if (decision.action === "conflict") {
+      logInfo(`Conflict detected on ${initial.host.hostname}: ${decision.reason}`);
+      recordAutoSyncOutcome(opts.stateDir, {
+        outcome: "conflict",
+        message: decision.reason,
+        commit: initial.repo.headCommit,
+      });
+      const refreshed = await inspectHost(rawOpts, false);
+      return {
+        ok: true,
+        outcome: "conflict",
+        message: decision.reason,
+        commit: refreshed.repo.headCommit,
+        steps,
+        inspect: refreshed,
+      };
+    }
+
+    if (decision.action === "pull-apply") {
+      logInfo(`Auto pull & apply on ${initial.host.hostname}: ${decision.reason}`);
+      const applyRes = await applySync(rawOpts, { pullFirst: Boolean(decision.pullFirst) });
+      steps.push(...applyRes.steps);
+      const msg =
+        applyRes.reloadedPlugins.length > 0
+          ? `Synced to ${applyRes.inspect.repo.headCommit || "-"} (reloaded: ${applyRes.reloadedPlugins.join(", ")})`
+          : `Synced to ${applyRes.inspect.repo.headCommit || "-"}`;
+      recordAutoSyncOutcome(opts.stateDir, {
+        outcome: "pulled-and-applied",
+        message: msg,
+        commit: applyRes.inspect.repo.headCommit,
+      });
+      const refreshed = await inspectHost(rawOpts, false);
+      return {
+        ok: true,
+        outcome: "pulled-and-applied",
+        message: msg,
+        commit: refreshed.repo.headCommit,
+        steps,
+        inspect: refreshed,
+      };
+    }
+
+    if (decision.action === "export-push") {
+      logInfo(`Auto export & push on ${initial.host.hostname}: ${decision.reason}`);
+      const exportRes = await exportAndPush(rawOpts, {
+        push: true,
+        rollbackOnPushFailure: true,
+      });
+      steps.push({ step: "export-push", ok: true, detail: exportRes.message });
+      const outcome = exportRes.committed || exportRes.pushed ? "exported-and-pushed" : "in-sync";
+      recordAutoSyncOutcome(opts.stateDir, {
+        outcome,
+        message: exportRes.message,
+        commit: exportRes.commitHash,
+      });
+      const refreshed = await inspectHost(rawOpts, false);
+      return {
+        ok: true,
+        outcome,
+        message: exportRes.message,
+        commit: refreshed.repo.headCommit,
+        steps,
+        inspect: refreshed,
+      };
+    }
+
+    const fallbackMsg = "No action taken";
+    recordAutoSyncOutcome(opts.stateDir, { outcome: "in-sync", message: fallbackMsg });
+    return {
+      ok: true,
+      outcome: "in-sync",
+      message: fallbackMsg,
+      commit: initial.repo.headCommit,
+      steps,
+      inspect: await inspectHost(rawOpts, false),
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logInfo(`Mutual sync cycle error: ${msg}`);
+    recordAutoSyncOutcome(opts.stateDir, { outcome: "error", message: msg });
+    const inspectAfter = await inspectHost(rawOpts, false);
+    return {
+      ok: false,
+      outcome: "error",
+      message: msg,
+      commit: inspectAfter.repo.headCommit,
+      steps,
+      inspect: inspectAfter,
+    };
+  }
+}
+
+/**
+ * Extract target revision string from a `paseo plugin update --check --json` entry.
+ * @param {any} entry
+ */
+function extractTargetRevision(entry) {
+  const target = entry?.target;
+  if (!target || typeof target !== "object") return null;
+  if (typeof target.commit === "string" && target.commit) return target.commit;
+  if (typeof target.version === "string" && target.version) return target.version;
+  return null;
+}
+
+/**
+ * Determine whether a `paseo plugin update --check --json` entry indicates an update is available.
+ * @param {any} entry
+ */
+export function hasPluginUpdateAvailable(entry) {
+  const outcome = String(entry?.outcome || "").toLowerCase();
+  if (outcome === "current" || outcome === "up-to-date" || outcome === "skipped") {
+    return false;
+  }
+  const currentRev = entry?.current?.currentRevision ?? null;
+  const targetRev = extractTargetRevision(entry);
+  if (targetRev && currentRev && targetRev !== currentRev) {
+    return true;
+  }
+  return outcome === "available" || outcome === "update" || outcome === "update-available";
+}
+
+/**
+ * Schedule a detached self-update of paseo-fleet-sync so the RPC response finishes before reload.
+ * @param {string} cliPath
+ * @param {string} selfId
+ * @param {NodeJS.ProcessEnv} env
+ */
+function scheduleDetachedSelfUpdate(cliPath, selfId, env) {
+  const script = [
+    'const { spawn } = require("node:child_process");',
+    "const cli = process.argv[1];",
+    "const id = process.argv[2];",
+    "setTimeout(() => {",
+    '  const child = spawn(cli, ["plugin", "update", id, "--yes"], { stdio: "ignore" });',
+    "  child.unref();",
+    "}, 1000);",
+  ].join("\n");
+  const launcher = spawn(process.execPath, ["-e", script, cliPath, selfId], {
+    detached: true,
+    stdio: "ignore",
+    env,
+  });
+  launcher.unref();
+}
+
+/**
+ * Check or update all enabled managed plugins on this host.
+ * @param {object} [rawOpts]
+ * @param {{ checkOnly?: boolean; includeSelf?: boolean; detachedSelfUpdate?: boolean }} [updateOpts]
+ */
+export async function updateInstalledPlugins(rawOpts = {}, updateOpts = {}) {
+  const opts = resolveRuntimeOptions(rawOpts);
+  const env = buildEnrichedEnv(opts.homeDir);
+  const checkOnly = Boolean(updateOpts.checkOnly);
+  const includeSelf = updateOpts.includeSelf !== false;
+  const detachedSelfUpdate = updateOpts.detachedSelfUpdate !== false;
+
+  const host = await checkHostHealth(opts.cliPath, env, opts.homeDir, opts.paseoHome);
+  if (host.error || !host.cliPath) {
+    throw new Error(host.error || "Paseo CLI is unavailable");
+  }
+  if (host.versionMismatch) {
+    throw new Error(
+      `Paseo CLI (${host.cliVersion}) != running daemon (${host.daemonVersion}). Restart the Paseo daemon on ${host.hostname} before updating plugins.`,
+    );
+  }
+
+  const selfId = fs.existsSync(path.join(opts.repoPath, "manifest.json"))
+    ? readManifest(opts.repoPath).selfPluginId || DEFAULT_SELF_PLUGIN_ID
+    : DEFAULT_SELF_PLUGIN_ID;
+
+  const installed = await listInstalledPlugins(host.cliPath, env);
+  const enabledById = new Map(
+    installed.filter((p) => p.enabled).map((p) => [p.id, p]),
+  );
+
+  const checkRes = await runCmd(
+    host.cliPath,
+    ["plugin", "update", "--all", "--check", "--json"],
+    { env, timeoutMs: 120_000 },
+  );
+  const entries = JSON.parse(checkRes.stdout);
+  if (!Array.isArray(entries)) {
+    throw new Error("Unexpected output from `paseo plugin update --all --check --json`");
+  }
+
+  const items = [];
+  let updatedCount = 0;
+  let availableCount = 0;
+  let selfNeedsUpdate = false;
+
+  for (const entry of entries) {
+    const id = String(entry?.id || "");
+    if (!id || !enabledById.has(id)) continue;
+    const plugin = enabledById.get(id);
+    const kind = plugin?.installation?.identity?.kind ?? null;
+    const isSelf = id === selfId;
+    const currentRevision = entry?.current?.currentRevision ?? null;
+    const targetRevision = extractTargetRevision(entry);
+
+    if (kind === "directory") {
+      items.push({
+        id,
+        isSelf,
+        status: "skipped",
+        currentRevision,
+        targetRevision,
+        detail: "Local directory plugin (managed manually)",
+      });
+      continue;
+    }
+
+    if (!hasPluginUpdateAvailable(entry)) {
+      items.push({
+        id,
+        isSelf,
+        status: "current",
+        currentRevision,
+        targetRevision,
+        detail: "Already up to date",
+      });
+      continue;
+    }
+
+    availableCount += 1;
+    const revSummary = `${String(currentRevision || "?").slice(0, 8)} -> ${String(targetRevision || "?").slice(0, 8)}`;
+
+    if (checkOnly) {
+      items.push({
+        id,
+        isSelf,
+        status: "available",
+        currentRevision,
+        targetRevision,
+        detail: `Update available (${revSummary})`,
+      });
+      continue;
+    }
+
+    if (isSelf) {
+      if (!includeSelf) {
+        items.push({
+          id,
+          isSelf: true,
+          status: "skipped",
+          currentRevision,
+          targetRevision,
+          detail: `Self-update skipped (${revSummary})`,
+        });
+      } else {
+        selfNeedsUpdate = true;
+        items.push({
+          id,
+          isSelf: true,
+          status: detachedSelfUpdate ? "scheduled" : "updated",
+          currentRevision,
+          targetRevision,
+          detail: detachedSelfUpdate
+            ? `Self-update scheduled (${revSummary})`
+            : `Updated (${revSummary})`,
+        });
+      }
+      continue;
+    }
+
+    try {
+      logInfo(`Updating plugin ${id} (${revSummary})`);
+      await runCmd(host.cliPath, ["plugin", "update", id, "--yes", "--json"], {
+        env,
+        timeoutMs: 180_000,
+      });
+      updatedCount += 1;
+      items.push({
+        id,
+        isSelf: false,
+        status: "updated",
+        currentRevision,
+        targetRevision,
+        detail: `Updated (${revSummary})`,
+      });
+    } catch (err) {
+      items.push({
+        id,
+        isSelf: false,
+        status: "error",
+        currentRevision,
+        targetRevision,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  let selfUpdateScheduled = false;
+  if (!checkOnly && selfNeedsUpdate) {
+    if (detachedSelfUpdate) {
+      logInfo(`Scheduling detached self-update for ${selfId}`);
+      scheduleDetachedSelfUpdate(host.cliPath, selfId, env);
+      selfUpdateScheduled = true;
+    } else {
+      logInfo(`Updating self plugin ${selfId}`);
+      await runCmd(host.cliPath, ["plugin", "update", selfId, "--yes", "--json"], {
+        env,
+        timeoutMs: 180_000,
+      });
+      updatedCount += 1;
+    }
+  }
+
+  const inspectAfter = await inspectHost(rawOpts, false);
+  const hasErrors = items.some((i) => i.status === "error");
+  let message;
+  if (checkOnly) {
+    message =
+      availableCount === 0
+        ? "All enabled plugins are up to date."
+        : `${availableCount} enabled plugin(s) have updates available.`;
+  } else if (updatedCount === 0 && !selfUpdateScheduled && !hasErrors) {
+    message = "All enabled plugins are already up to date.";
+  } else {
+    const parts = [];
+    if (updatedCount > 0) parts.push(`Updated ${updatedCount} plugin(s)`);
+    if (selfUpdateScheduled) parts.push("Fleet Sync self-update scheduled (reloading shortly)");
+    if (hasErrors) parts.push("some plugins failed to update");
+    message = parts.join("; ") + ".";
+  }
+
+  return {
+    ok: !hasErrors,
+    updatedCount,
+    availableCount,
+    selfUpdateScheduled,
+    message,
+    items,
     inspect: inspectAfter,
   };
 }

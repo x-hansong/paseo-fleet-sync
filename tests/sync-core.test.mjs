@@ -6,7 +6,10 @@ import test from "node:test";
 import {
   canonicalizeContent,
   computeDiffPlans,
+  computeLocalSnapshot,
+  decideMutualSyncAction,
   expandHome,
+  hasPluginUpdateAvailable,
 } from "../server/sync-core.mjs";
 
 test("expandHome expands {{HOME}} and leading tilde", () => {
@@ -104,4 +107,279 @@ test("computeDiffPlans computes install, enable, disable, migrate-to-git, and se
   assert.equal(sByLabel["plugin-settings/turn-speed/meter-state.json"], undefined);
 
   fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test("computeLocalSnapshot is deterministic across hosts, key order, excluded files, and {{HOME}}", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-fleet-sync-snap-"));
+  const homeA = path.join(tmp, "home-a");
+  const homeB = path.join(tmp, "home-b");
+  const paseoA = path.join(homeA, ".paseo");
+  const paseoB = path.join(homeB, ".paseo");
+
+  fs.mkdirSync(path.join(paseoA, "plugin-settings", "better-paseo"), { recursive: true });
+  fs.mkdirSync(path.join(paseoA, "plugin-settings", "turn-speed"), { recursive: true });
+  fs.mkdirSync(path.join(paseoA, "plugin-settings", "paseo-fleet-sync"), { recursive: true });
+  fs.mkdirSync(path.join(homeA, ".config", "paseo"), { recursive: true });
+
+  fs.mkdirSync(path.join(paseoB, "plugin-settings", "better-paseo"), { recursive: true });
+  fs.mkdirSync(path.join(paseoB, "plugin-settings", "turn-speed"), { recursive: true });
+  fs.mkdirSync(path.join(paseoB, "plugin-settings", "paseo-fleet-sync"), { recursive: true });
+  fs.mkdirSync(path.join(homeB, ".config", "paseo"), { recursive: true });
+
+  fs.writeFileSync(
+    path.join(paseoA, "plugin-settings", "better-paseo", "presentation.json"),
+    JSON.stringify({ version: 1, values: { a: 1, b: true } }),
+  );
+  fs.writeFileSync(
+    path.join(paseoB, "plugin-settings", "better-paseo", "presentation.json"),
+    JSON.stringify({ values: { b: true, a: 1 }, version: 1 }),
+  );
+  // Excluded files differ across hosts -> must not change snapshot hash.
+  fs.writeFileSync(
+    path.join(paseoA, "plugin-settings", "turn-speed", "meter-state.json"),
+    JSON.stringify({ tokPerSec: 120 }),
+  );
+  fs.writeFileSync(
+    path.join(paseoB, "plugin-settings", "turn-speed", "meter-state.json"),
+    JSON.stringify({ tokPerSec: 45 }),
+  );
+  fs.writeFileSync(
+    path.join(paseoA, "plugin-settings", "paseo-fleet-sync", "fleet-sync.json"),
+    JSON.stringify({ repoUrl: "git@github.com:a/b.git" }),
+  );
+  fs.writeFileSync(
+    path.join(paseoB, "plugin-settings", "paseo-fleet-sync", "fleet-sync.json"),
+    JSON.stringify({ repoUrl: "https://github.com/a/b.git" }),
+  );
+  // External templated file has different HOME paths -> should normalize identically.
+  fs.writeFileSync(
+    path.join(homeA, ".config", "paseo", "prompt-manager.json"),
+    JSON.stringify({ directory: `${homeA}/.config/paseo/prompt-lib`, syncMode: "changes" }),
+  );
+  fs.writeFileSync(
+    path.join(homeB, ".config", "paseo", "prompt-manager.json"),
+    JSON.stringify({ syncMode: "changes", directory: `${homeB}/.config/paseo/prompt-lib` }),
+  );
+
+  const manifest = {
+    schemaVersion: 1,
+    selfPluginId: "paseo-fleet-sync",
+    plugins: {
+      enabled: [
+        { id: "better-paseo", installSpec: "roundreddot/better-paseo" },
+        { id: "turn-speed", installSpec: "drenalol/turn-speed" },
+      ],
+      disabled: ["paseo-cafe", "spaces"],
+    },
+    settings: {
+      pluginSettings: {
+        excludePlugins: ["paseo-fleet-sync"],
+        excludeFiles: ["turn-speed/meter-state.json"],
+      },
+      externalFiles: [
+        {
+          id: "prompt-manager",
+          pluginId: "paseo-prompt-manager",
+          repoPath: "settings/external/prompt-manager.json.tmpl",
+          targetPath: "{{HOME}}/.config/paseo/prompt-manager.json",
+          templateHome: true,
+        },
+      ],
+    },
+  };
+
+  // Host A has paseo-cafe installed & disabled; Host B does not have it installed at all.
+  const installedA = [
+    { id: "better-paseo", enabled: true },
+    { id: "turn-speed", enabled: true },
+    { id: "paseo-cafe", enabled: false },
+    { id: "paseo-fleet-sync", enabled: true },
+  ];
+  const installedB = [
+    { id: "turn-speed", enabled: true },
+    { id: "better-paseo", enabled: true },
+    { id: "paseo-fleet-sync", enabled: true },
+  ];
+
+  const snapA = computeLocalSnapshot(manifest, installedA, { paseoHome: paseoA, homeDir: homeA });
+  const snapB = computeLocalSnapshot(manifest, installedB, { paseoHome: paseoB, homeDir: homeB });
+  assert.equal(snapA.hash, snapB.hash);
+
+  // Changing a synced setting on Host B changes the snapshot hash.
+  fs.writeFileSync(
+    path.join(paseoB, "plugin-settings", "better-paseo", "presentation.json"),
+    JSON.stringify({ version: 1, values: { a: 2, b: true } }),
+  );
+  const snapBModified = computeLocalSnapshot(manifest, installedB, {
+    paseoHome: paseoB,
+    homeDir: homeB,
+  });
+  assert.notEqual(snapA.hash, snapBModified.hash);
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test("decideMutualSyncAction enforces safe 3-way mutual sync rules", () => {
+  // Unseeded host that is already in sync -> seed baseline, never blind push.
+  assert.equal(
+    decideMutualSyncAction({
+      hasBaseline: false,
+      localChanged: false,
+      remoteChanged: false,
+      localRepoAhead: false,
+      pendingChangesCount: 0,
+      baselineCommitMatchesHead: true,
+      resumingInterruptedApply: false,
+      allowPullApply: true,
+      allowExportPush: true,
+    }).action,
+    "seed-baseline",
+  );
+
+  // Unseeded host with pending differences -> pull & apply from repo, never overwrite fleet.
+  assert.equal(
+    decideMutualSyncAction({
+      hasBaseline: false,
+      localChanged: false,
+      remoteChanged: true,
+      localRepoAhead: false,
+      pendingChangesCount: 2,
+      baselineCommitMatchesHead: true,
+      resumingInterruptedApply: false,
+      allowPullApply: true,
+      allowExportPush: true,
+    }).action,
+    "pull-apply",
+  );
+
+  // Only remote changed -> pull & apply.
+  assert.equal(
+    decideMutualSyncAction({
+      hasBaseline: true,
+      localChanged: false,
+      remoteChanged: true,
+      localRepoAhead: false,
+      pendingChangesCount: 0,
+      baselineCommitMatchesHead: true,
+      resumingInterruptedApply: false,
+      allowPullApply: true,
+      allowExportPush: true,
+    }).action,
+    "pull-apply",
+  );
+
+  // Only local changed -> export & push.
+  assert.equal(
+    decideMutualSyncAction({
+      hasBaseline: true,
+      localChanged: true,
+      remoteChanged: false,
+      localRepoAhead: false,
+      pendingChangesCount: 1,
+      baselineCommitMatchesHead: true,
+      resumingInterruptedApply: false,
+      allowPullApply: true,
+      allowExportPush: true,
+    }).action,
+    "export-push",
+  );
+
+  // Local changed while autoExportPush is off -> skip (never overwrite local edits!).
+  assert.equal(
+    decideMutualSyncAction({
+      hasBaseline: true,
+      localChanged: true,
+      remoteChanged: false,
+      localRepoAhead: false,
+      pendingChangesCount: 1,
+      baselineCommitMatchesHead: true,
+      resumingInterruptedApply: false,
+      allowPullApply: true,
+      allowExportPush: false,
+    }).action,
+    "skip",
+  );
+
+  // Both remote and local changed -> conflict!
+  assert.equal(
+    decideMutualSyncAction({
+      hasBaseline: true,
+      localChanged: true,
+      remoteChanged: true,
+      localRepoAhead: false,
+      pendingChangesCount: 1,
+      baselineCommitMatchesHead: true,
+      resumingInterruptedApply: false,
+      allowPullApply: true,
+      allowExportPush: true,
+    }).action,
+    "conflict",
+  );
+
+  // Interrupted apply resumes cleanly instead of flagging false conflict.
+  assert.equal(
+    decideMutualSyncAction({
+      hasBaseline: true,
+      localChanged: true,
+      remoteChanged: false,
+      localRepoAhead: false,
+      pendingChangesCount: 2,
+      baselineCommitMatchesHead: false,
+      resumingInterruptedApply: true,
+      allowPullApply: true,
+      allowExportPush: true,
+    }).action,
+    "pull-apply",
+  );
+
+  // Everything unchanged -> in-sync.
+  assert.equal(
+    decideMutualSyncAction({
+      hasBaseline: true,
+      localChanged: false,
+      remoteChanged: false,
+      localRepoAhead: false,
+      pendingChangesCount: 0,
+      baselineCommitMatchesHead: true,
+      resumingInterruptedApply: false,
+      allowPullApply: true,
+      allowExportPush: true,
+    }).action,
+    "in-sync",
+  );
+});
+
+test("hasPluginUpdateAvailable detects git and npm update outcomes accurately", () => {
+  assert.equal(
+    hasPluginUpdateAvailable({
+      outcome: "current",
+      current: { currentRevision: "aaa" },
+      target: { kind: "git", commit: "aaa" },
+    }),
+    false,
+  );
+  assert.equal(
+    hasPluginUpdateAvailable({
+      outcome: "available",
+      current: { currentRevision: "aaa" },
+      target: { kind: "git", commit: "bbb" },
+    }),
+    true,
+  );
+  assert.equal(
+    hasPluginUpdateAvailable({
+      outcome: "update",
+      current: { currentRevision: "1.4.2" },
+      target: { kind: "npm", version: "1.5.0" },
+    }),
+    true,
+  );
+  assert.equal(
+    hasPluginUpdateAvailable({
+      outcome: "skipped",
+      current: { currentRevision: "aaa" },
+      target: { kind: "git", commit: "bbb" },
+    }),
+    false,
+  );
 });

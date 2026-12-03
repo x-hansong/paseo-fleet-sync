@@ -63,6 +63,35 @@ export const hostHealthSchema = z.object({
   error: z.string().nullable(),
 });
 
+export const autoSyncOutcomeSchema = z.enum([
+  "idle",
+  "in-sync",
+  "pulled-and-applied",
+  "exported-and-pushed",
+  "conflict",
+  "skipped",
+  "error",
+]);
+
+export type AutoSyncOutcome = z.output<typeof autoSyncOutcomeSchema>;
+
+export const autoSyncStatusSchema = z.object({
+  enabled: z.boolean(),
+  autoPullApply: z.boolean(),
+  autoExportPush: z.boolean(),
+  intervalMinutes: z.number().int(),
+  running: z.boolean(),
+  lastRunAt: z.string().nullable(),
+  nextRunAt: z.string().nullable(),
+  lastOutcome: autoSyncOutcomeSchema,
+  lastMessage: z.string().nullable(),
+  lastCommit: z.string().nullable(),
+  baselineCommit: z.string().nullable(),
+  localChangesDetected: z.boolean(),
+});
+
+export type AutoSyncStatus = z.output<typeof autoSyncStatusSchema>;
+
 export const inspectResultSchema = z.object({
   checkedAt: z.string(),
   host: hostHealthSchema,
@@ -79,6 +108,7 @@ export const inspectResultSchema = z.object({
   pendingChangesCount: z.number().int(),
   canApply: z.boolean(),
   blockReason: z.string().nullable(),
+  autoSync: autoSyncStatusSchema.optional(),
 });
 
 export type InspectResult = z.output<typeof inspectResultSchema>;
@@ -101,6 +131,17 @@ export const backupSummarySchema = z.object({
 });
 
 export type BackupSummary = z.output<typeof backupSummarySchema>;
+
+export const pluginUpdateItemSchema = z.object({
+  id: z.string(),
+  isSelf: z.boolean(),
+  status: z.enum(["current", "available", "updated", "scheduled", "skipped", "error"]),
+  currentRevision: z.string().nullable(),
+  targetRevision: z.string().nullable(),
+  detail: z.string(),
+});
+
+export type PluginUpdateItem = z.output<typeof pluginUpdateItemSchema>;
 
 export const inspectRpc = defineRpc({
   name: "fleet.inspect",
@@ -141,6 +182,7 @@ export const exportAndPushRpc = defineRpc({
   input: z.object({
     push: z.boolean().optional(),
     commitMessage: z.string().optional(),
+    force: z.boolean().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
@@ -149,6 +191,36 @@ export const exportAndPushRpc = defineRpc({
     pushed: z.boolean(),
     commitHash: z.string().nullable(),
     message: z.string(),
+    inspect: inspectResultSchema,
+  }),
+});
+
+export const syncNowRpc = defineRpc({
+  name: "fleet.syncNow",
+  input: z.object({}),
+  output: z.object({
+    ok: z.boolean(),
+    outcome: autoSyncOutcomeSchema,
+    message: z.string(),
+    commit: z.string().nullable(),
+    steps: z.array(stepLogSchema),
+    inspect: inspectResultSchema,
+  }),
+});
+
+export const updatePluginsRpc = defineRpc({
+  name: "fleet.updatePlugins",
+  input: z.object({
+    checkOnly: z.boolean().optional(),
+    includeSelf: z.boolean().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    updatedCount: z.number().int(),
+    availableCount: z.number().int(),
+    selfUpdateScheduled: z.boolean(),
+    message: z.string(),
+    items: z.array(pluginUpdateItemSchema),
     inspect: inspectResultSchema,
   }),
 });

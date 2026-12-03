@@ -1,25 +1,31 @@
 # Fleet Sync
 
-Fleet Sync keeps enabled plugins, disabled plugins, and plugin settings synchronized across multiple Paseo daemon hosts through your own private Git repository.
+Fleet Sync keeps enabled plugins, disabled plugins, and whitelisted plugin settings synchronized mutually across multiple Paseo daemon hosts through your own private Git repository.
 
 ## How it works
 
-Each Paseo daemon reads and applies the same declarative `manifest.json` and settings templates from your private Git repository. Client surfaces (desktop, web, and mobile) share a single sidebar screen with Paseo's built-in host picker so you can inspect, apply, export, or roll back any connected host.
+Each Paseo daemon reads and writes the same declarative `manifest.json` and settings templates in your private Git repository. Client surfaces (desktop, web, and mobile) share a single sidebar screen with Paseo's built-in host picker so you can inspect, sync, export, update plugins, or roll back any connected host.
 
-The plugin does not pin plugin versions; it ensures listed enabled plugins are installed and enabled, listed disabled plugins are disabled, and whitelisted plugin settings are synchronized. Local `{{HOME}}` placeholders in external settings files are expanded per host.
+Each host stores a local 3-way sync baseline under `~/.local/state/paseo-fleet-sync/sync-state.json`. When background sync runs (30 seconds after daemon startup and on the configured interval):
+
+- If only the remote repository has new commits, the host pulls fast-forward, creates a local backup, applies plugin and settings changes, and reloads only affected plugins.
+- If only the local host has plugin or whitelisted settings changes since its last synced baseline, the host exports, commits, and pushes them to the private repository so other hosts pick them up automatically.
+- If both the local host and the remote repository changed concurrently, automatic sync pauses and prompts you in the UI to either apply remote changes or force-push local changes.
+
+The plugin does not pin plugin versions during config convergence; you can trigger manual updates for all enabled plugins from the Fleet Sync screen. Local `{{HOME}}` placeholders in external settings files are expanded per host.
 
 ## Setup
 
-1. Create a private Git repository containing `manifest.json` and your settings files.
-2. Open Settings > Plugins > Fleet Sync on each host and set the Git remote URL (SSH or HTTPS) and optional local path (defaults to `~/.config/paseo/sync-config`).
+1. Create a private Git repository containing `manifest.json` and your settings files, and ensure each participating host has Git read/write access to it.
+2. Open Settings > Plugins > Fleet Sync on each host to configure the Git remote URL, optional local repo path (defaults to `~/.config/paseo/sync-config`), auto-pull and auto-push toggles, and check interval.
 3. If your daemon runs in a GUI environment whose `PATH` does not include `paseo`, set the absolute CLI path in plugin settings.
-4. Open Fleet Sync from the sidebar, click Clone / Pull Repo, review the diff, and apply.
+4. Open Fleet Sync from the sidebar and run Sync Now or Pull & Apply to initialize the local baseline.
 
 ## Capabilities, data, and limits
 
 - Reads local plugin status and writes files inside `$PASEO_HOME/plugin-settings/` and configured external template targets.
 - Runs local `git` and `paseo` CLI commands as the daemon user.
 - Sends configuration data only to the Git remote you configure.
-- Refuses to apply changes when the installed `paseo` CLI version differs from the running daemon version.
+- Refuses to apply changes or update plugins when the installed `paseo` CLI version differs from the running daemon version.
 - Creates a local backup snapshot under `~/.local/state/paseo-fleet-sync/backups/` before applying changes.
 - Never syncs `config.json` as a whole, `hosts.json`, `daemon-keypair.json`, `plugin-data/`, or Fleet Sync's own host-specific settings.

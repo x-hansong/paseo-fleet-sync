@@ -7,11 +7,17 @@ import {
   SettingsInput,
   SettingsSection,
   SettingsSelect,
+  SettingsSwitch,
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
-import { type FleetSyncLanguage, fleetSyncSettings } from "../shared/settings";
+import {
+  type AutoSyncInterval,
+  type FleetSyncLanguage,
+  type FleetSyncSettings,
+  fleetSyncSettings,
+} from "../shared/settings";
 import { useFleetSyncI18n } from "./i18n";
 
 export function FleetSyncSettingsScreen({ theme, layout }: PluginSurfaceProps) {
@@ -53,13 +59,17 @@ export function FleetSyncSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const values = state.values;
   const revision = state.revision;
 
-  const saveAll = async (overrideLang?: FleetSyncLanguage) => {
+  const saveAll = async (overrides: Partial<FleetSyncSettings> = {}) => {
     const ok = await state.save(
       {
         repoUrl: repoUrl.trim(),
         repoPath: repoPath.trim(),
         cliPath: cliPath.trim(),
-        language: overrideLang ?? values.language,
+        language: values.language,
+        autoPullApply: values.autoPullApply,
+        autoExportPush: values.autoExportPush,
+        autoSyncIntervalMinutes: values.autoSyncIntervalMinutes,
+        ...overrides,
       },
       revision,
     );
@@ -81,6 +91,44 @@ export function FleetSyncSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         alignSelf: "center",
       }}
     >
+      <SettingsSection title={t("settingsSectionAutoSync")}>
+        <SettingsCard>
+          <SettingsSwitch
+            label={t("autoPullLabel")}
+            hint={t("autoPullHint")}
+            value={values.autoPullApply}
+            disabled={state.saving}
+            onValueChange={(autoPullApply) => {
+              void saveAll({ autoPullApply });
+            }}
+          />
+          <SettingsSwitch
+            label={t("autoPushLabel")}
+            hint={t("autoPushHint")}
+            value={values.autoExportPush}
+            disabled={state.saving}
+            onValueChange={(autoExportPush) => {
+              void saveAll({ autoExportPush });
+            }}
+          />
+          <SettingsSelect<AutoSyncInterval>
+            label={t("intervalLabel")}
+            hint={t("intervalHint")}
+            value={values.autoSyncIntervalMinutes}
+            disabled={state.saving}
+            options={[
+              { label: `5 ${t("intervalUnit")}`, value: "5" },
+              { label: `15 ${t("intervalUnit")}`, value: "15" },
+              { label: `30 ${t("intervalUnit")}`, value: "30" },
+              { label: `60 ${t("intervalUnit")}`, value: "60" },
+            ]}
+            onValueChange={(autoSyncIntervalMinutes) => {
+              void saveAll({ autoSyncIntervalMinutes });
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
       <SettingsSection title={t("settingsSectionRepo")}>
         <SettingsCard>
           <SettingsInput
@@ -123,7 +171,7 @@ export function FleetSyncSettingsScreen({ theme, layout }: PluginSurfaceProps) {
               { label: "English", value: "en" },
             ]}
             onValueChange={(language) => {
-              void saveAll(language);
+              void saveAll({ language });
             }}
           />
           <SettingsAction

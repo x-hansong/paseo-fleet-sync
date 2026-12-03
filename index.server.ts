@@ -6,6 +6,8 @@ import {
   inspectRpc,
   listBackupsRpc,
   restoreBackupRpc,
+  syncNowRpc,
+  updatePluginsRpc,
 } from "./shared/contracts";
 import { fleetSyncSettings } from "./shared/settings";
 import {
@@ -15,17 +17,24 @@ import {
   handleInspect,
   handleListBackups,
   handleRestoreBackup,
+  handleSyncNow,
+  handleUpdatePlugins,
 } from "./server/handlers";
+import { FleetSyncScheduler } from "./server/scheduler";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(fleetSyncSettings);
+  const scheduler = new FleetSyncScheduler(settings);
+  scheduler.start();
 
-  server.handle(inspectRpc, (input) => handleInspect(input, settings));
-  server.handle(cloneOrPullRpc, () => handleCloneOrPull(settings));
-  server.handle(applyRpc, (input) => handleApply(input, settings));
-  server.handle(exportAndPushRpc, (input) => handleExportAndPush(input, settings));
-  server.handle(listBackupsRpc, () => handleListBackups(settings));
-  server.handle(restoreBackupRpc, (input) => handleRestoreBackup(input, settings));
+  server.handle(inspectRpc, (input) => handleInspect(input, scheduler));
+  server.handle(cloneOrPullRpc, () => handleCloneOrPull(scheduler));
+  server.handle(applyRpc, (input) => handleApply(input, scheduler));
+  server.handle(exportAndPushRpc, (input) => handleExportAndPush(input, scheduler));
+  server.handle(syncNowRpc, () => handleSyncNow(scheduler));
+  server.handle(updatePluginsRpc, (input) => handleUpdatePlugins(input, scheduler));
+  server.handle(listBackupsRpc, () => handleListBackups(scheduler));
+  server.handle(restoreBackupRpc, (input) => handleRestoreBackup(input, scheduler));
 
-  return () => {};
+  return () => scheduler.stop();
 }

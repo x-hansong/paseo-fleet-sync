@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
+  type AutoSyncOutcome,
   type InspectResult,
   type PluginPlanItem,
   type SettingPlanItem,
@@ -13,22 +14,38 @@ import {
   inspectRpc,
   listBackupsRpc,
   restoreBackupRpc,
+  syncNowRpc,
+  updatePluginsRpc,
 } from "../shared/contracts";
-import { useFleetSyncI18n } from "./i18n";
+import { type MessageKey, useFleetSyncI18n } from "./i18n";
 
 function ActionButton({
   label,
   onPress,
   disabled,
   primary,
+  danger,
   colors,
 }: {
   label: string;
   onPress: () => void;
   disabled?: boolean;
   primary?: boolean;
+  danger?: boolean;
   colors: PluginScreenProps["theme"]["colors"];
 }) {
+  const borderColor = primary
+    ? colors.accent
+    : danger
+      ? colors.statusDanger
+      : colors.border;
+  const backgroundColor = primary ? colors.accent : colors.surface2;
+  const textColor = primary
+    ? colors.accentForeground
+    : danger
+      ? colors.statusDanger
+      : colors.foreground;
+
   return (
     <Pressable
       accessibilityRole="button"
@@ -39,14 +56,14 @@ function ActionButton({
         paddingVertical: 9,
         borderRadius: 8,
         borderWidth: 1,
-        borderColor: primary ? colors.accent : colors.border,
-        backgroundColor: primary ? colors.accent : colors.surface2,
+        borderColor,
+        backgroundColor,
         opacity: disabled ? 0.5 : 1,
       }}
     >
       <Text
         style={{
-          color: primary ? colors.accentForeground : colors.foreground,
+          color: textColor,
           fontSize: 13,
           fontWeight: "600",
         }}
@@ -100,6 +117,44 @@ function settingTone(item: SettingPlanItem): "ok" | "accent" {
   return item.action === "ok" ? "ok" : "accent";
 }
 
+function outcomeTone(outcome: AutoSyncOutcome): "ok" | "warn" | "danger" | "accent" {
+  if (outcome === "conflict" || outcome === "error") return "danger";
+  if (outcome === "skipped") return "warn";
+  if (outcome === "pulled-and-applied" || outcome === "exported-and-pushed") return "accent";
+  return "ok";
+}
+
+function outcomeLabelKey(outcome: AutoSyncOutcome): MessageKey {
+  switch (outcome) {
+    case "in-sync":
+      return "outcomeInSync";
+    case "pulled-and-applied":
+      return "outcomePulled";
+    case "exported-and-pushed":
+      return "outcomeExported";
+    case "conflict":
+      return "outcomeConflict";
+    case "skipped":
+      return "outcomeSkipped";
+    case "error":
+      return "outcomeError";
+    default:
+      return "outcomeIdle";
+  }
+}
+
+function formatShortTime(iso: string | null): string {
+  if (!iso) return "";
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  } catch {
+    return iso;
+  }
+}
+
 export function createFleetSyncScreen(openSettings: () => void) {
   return function FleetSyncScreen({ theme, layout }: PluginScreenProps) {
     const colors = theme.colors;
@@ -111,6 +166,8 @@ export function createFleetSyncScreen(openSettings: () => void) {
     const cloneOrPullCall = useRpc(cloneOrPullRpc);
     const applyCall = useRpc(applyRpc);
     const exportCall = useRpc(exportAndPushRpc);
+    const syncNowCall = useRpc(syncNowRpc);
+    const updatePluginsCall = useRpc(updatePluginsRpc);
     const listBackupsCall = useRpc(listBackupsRpc);
     const restoreCall = useRpc(restoreBackupRpc);
 
@@ -131,6 +188,28 @@ export function createFleetSyncScreen(openSettings: () => void) {
       queryClient.setQueryData(["fleet-sync", "inspect"], next);
       void queryClient.invalidateQueries({ queryKey: ["fleet-sync", "backups"] });
     };
+
+    const syncNowMutation = useMutation({
+      mutationFn: () => syncNowCall({}),
+      onSuccess: (res) => {
+        setLastError(res.ok ? null : res.message);
+        setLastLogs([
+          `[${res.outcome}] ${res.message}`,
+          ...res.steps.map((s) => `[${s.ok ? "OK" : "FAIL"}] ${s.step}: ${s.detail}`),
+        ]);
+        updateInspectCache(res.inspect);
+        if (res.ok) {
+          toast.show(t("syncNowDone"));
+        } else {
+          toast.error(res.message);
+        }
+      },
+      onError: (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        setLastError(msg);
+        toast.error(msg);
+      },
+    });
 
     const refreshMutation = useMutation({
       mutationFn: () => inspectCall({ fetch: true }),
@@ -178,12 +257,34 @@ export function createFleetSyncScreen(openSettings: () => void) {
     });
 
     const exportMutation = useMutation({
-      mutationFn: () => exportCall({ push: true }),
+      mutationFn: (force: boolean) => exportCall({ push: true, force }),
       onSuccess: (res) => {
         setLastError(null);
         setLastLogs([res.message, ...res.changedFiles.map((f) => `  ${f}`)]);
         updateInspectCache(res.inspect);
         toast.show(t("exportDone"));
+      },
+      onError: (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        setLastError(msg);
+        toast.error(msg);
+      },
+    });
+
+    const updatePluginsMutation = useMutation({
+      mutationFn: () => updatePluginsCall({ checkOnly: false, includeSelf: true }),
+      onSuccess: (res) => {
+        setLastError(res.ok ? null : res.message);
+        setLastLogs([
+          res.message,
+          ...res.items.map((item) => `[${item.status.toUpperCase()}] ${item.id}: ${item.detail}`),
+        ]);
+        updateInspectCache(res.inspect);
+        if (res.ok) {
+          toast.show(t("updatePluginsDone"));
+        } else {
+          toast.error(res.message);
+        }
       },
       onError: (err) => {
         const msg = err instanceof Error ? err.message : String(err);
@@ -212,10 +313,12 @@ export function createFleetSyncScreen(openSettings: () => void) {
     });
 
     const busy =
+      syncNowMutation.isPending ||
       refreshMutation.isPending ||
       pullMutation.isPending ||
       applyMutation.isPending ||
       exportMutation.isPending ||
+      updatePluginsMutation.isPending ||
       restoreMutation.isPending;
 
     if (inspectQuery.isPending) {
@@ -247,7 +350,11 @@ export function createFleetSyncScreen(openSettings: () => void) {
     }
 
     const data = inspectQuery.data;
+    const autoSync = data.autoSync;
     const backups = backupsQuery.data?.backups ?? [];
+    const hasConflict =
+      autoSync?.lastOutcome === "conflict" ||
+      (data.repo.behind > 0 && Boolean(autoSync?.localChangesDetected));
 
     const cardStyle = {
       backgroundColor: colors.surface1,
@@ -301,8 +408,14 @@ export function createFleetSyncScreen(openSettings: () => void) {
 
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
             <ActionButton
-              label={t("pullAndApply")}
+              label={t("syncNow")}
               primary
+              disabled={busy || data.host.versionMismatch || Boolean(data.host.error)}
+              onPress={() => syncNowMutation.mutate()}
+              colors={colors}
+            />
+            <ActionButton
+              label={t("pullAndApply")}
               disabled={busy || data.host.versionMismatch || Boolean(data.host.error)}
               onPress={() => applyMutation.mutate(true)}
               colors={colors}
@@ -310,7 +423,13 @@ export function createFleetSyncScreen(openSettings: () => void) {
             <ActionButton
               label={t("exportAndPush")}
               disabled={busy || !data.repo.isGitRepo || Boolean(data.host.error)}
-              onPress={() => exportMutation.mutate()}
+              onPress={() => exportMutation.mutate(false)}
+              colors={colors}
+            />
+            <ActionButton
+              label={t("updateAllPlugins")}
+              disabled={busy || data.host.versionMismatch || Boolean(data.host.error)}
+              onPress={() => updatePluginsMutation.mutate()}
               colors={colors}
             />
             <ActionButton
@@ -334,6 +453,43 @@ export function createFleetSyncScreen(openSettings: () => void) {
           </View>
         </View>
 
+        {/* Conflict Resolution Banner */}
+        {hasConflict && (
+          <View
+            style={{
+              backgroundColor: colors.surface1,
+              borderRadius: 10,
+              borderWidth: 1,
+              borderColor: colors.statusWarning,
+              padding: 14,
+              gap: 10,
+            }}
+          >
+            <Text style={{ color: colors.statusWarning, fontSize: 14, fontWeight: "700" }}>
+              {t("conflictTitle")}
+            </Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+              {t("conflictHint")}
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              <ActionButton
+                label={t("useRemoteBtn")}
+                primary
+                disabled={busy || data.host.versionMismatch || Boolean(data.host.error)}
+                onPress={() => applyMutation.mutate(true)}
+                colors={colors}
+              />
+              <ActionButton
+                label={t("overwriteRemoteBtn")}
+                danger
+                disabled={busy || !data.repo.isGitRepo || Boolean(data.host.error)}
+                onPress={() => exportMutation.mutate(true)}
+                colors={colors}
+              />
+            </View>
+          </View>
+        )}
+
         {/* Block / Error Banner */}
         {(data.blockReason || lastError) && (
           <View
@@ -351,6 +507,70 @@ export function createFleetSyncScreen(openSettings: () => void) {
             ) : null}
             {lastError ? (
               <Text style={{ color: colors.statusDanger, fontSize: 12 }}>{lastError}</Text>
+            ) : null}
+          </View>
+        )}
+
+        {/* Auto Mutual Sync Card */}
+        {autoSync && (
+          <View style={cardStyle}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 8,
+              }}
+            >
+              <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "700" }}>
+                {t("autoSyncCard")}
+              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                <StatusBadge
+                  text={autoSync.autoPullApply ? t("autoPullOn") : t("autoPullOff")}
+                  tone={autoSync.autoPullApply ? "accent" : "ok"}
+                  colors={colors}
+                />
+                <StatusBadge
+                  text={autoSync.autoExportPush ? t("autoPushOn") : t("autoPushOff")}
+                  tone={autoSync.autoExportPush ? "accent" : "ok"}
+                  colors={colors}
+                />
+                <StatusBadge
+                  text={`${autoSync.intervalMinutes} ${t("intervalUnit")}`}
+                  tone="ok"
+                  colors={colors}
+                />
+                <StatusBadge
+                  text={t(outcomeLabelKey(autoSync.lastOutcome))}
+                  tone={outcomeTone(autoSync.lastOutcome)}
+                  colors={colors}
+                />
+              </View>
+            </View>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+              {[
+                `${t("lastRunLabel")}: ${autoSync.lastRunAt ? formatShortTime(autoSync.lastRunAt) : t("neverRun")}`,
+                autoSync.nextRunAt
+                  ? `${t("nextRunLabel")}: ${formatShortTime(autoSync.nextRunAt)}`
+                  : "",
+                autoSync.baselineCommit
+                  ? `${t("baselineLabel")}: ${autoSync.baselineCommit}`
+                  : "",
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </Text>
+            {autoSync.lastMessage ? (
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                {autoSync.lastMessage}
+              </Text>
+            ) : null}
+            {autoSync.localChangesDetected ? (
+              <Text style={{ color: colors.statusWarning, fontSize: 12 }}>
+                {t("localChangesHint")}
+              </Text>
             ) : null}
           </View>
         )}

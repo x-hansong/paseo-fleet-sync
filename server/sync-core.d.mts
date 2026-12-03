@@ -1,4 +1,9 @@
-import type { BackupSummary, InspectResult } from "../shared/contracts";
+import type {
+  AutoSyncOutcome,
+  BackupSummary,
+  InspectResult,
+  PluginUpdateItem,
+} from "../shared/contracts";
 
 export interface RuntimeSyncOptions {
   repoPath?: string;
@@ -35,7 +40,12 @@ export function applySync(
 
 export function exportAndPush(
   rawOpts?: RuntimeSyncOptions,
-  exportOpts?: { push?: boolean; commitMessage?: string },
+  exportOpts?: {
+    push?: boolean;
+    commitMessage?: string;
+    force?: boolean;
+    rollbackOnPushFailure?: boolean;
+  },
 ): Promise<{
   ok: boolean;
   changedFiles: string[];
@@ -43,6 +53,39 @@ export function exportAndPush(
   pushed: boolean;
   commitHash: string | null;
   message: string;
+  inspect: InspectResult;
+}>;
+
+export function runMutualSyncCycle(
+  rawOpts?: RuntimeSyncOptions,
+  cycleOpts?: {
+    allowPullApply?: boolean;
+    allowExportPush?: boolean;
+    reason?: string;
+  },
+): Promise<{
+  ok: boolean;
+  outcome: AutoSyncOutcome;
+  message: string;
+  commit: string | null;
+  steps: Array<{ step: string; ok: boolean; detail: string }>;
+  inspect: InspectResult;
+}>;
+
+export function updateInstalledPlugins(
+  rawOpts?: RuntimeSyncOptions,
+  updateOpts?: {
+    checkOnly?: boolean;
+    includeSelf?: boolean;
+    detachedSelfUpdate?: boolean;
+  },
+): Promise<{
+  ok: boolean;
+  updatedCount: number;
+  availableCount: number;
+  selfUpdateScheduled: boolean;
+  message: string;
+  items: PluginUpdateItem[];
   inspect: InspectResult;
 }>;
 

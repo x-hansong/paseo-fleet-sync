@@ -1,76 +1,117 @@
+import { type FleetSyncScheduler, toRuntimeOptions } from "./scheduler";
 import {
-  DEFAULT_FLEET_SYNC_SETTINGS,
-  type FleetSyncSettings,
-} from "../shared/settings";
-import {
-  type RuntimeSyncOptions,
   applySync,
   cloneOrPullRepo,
   exportAndPush,
   inspectHost,
   listBackups,
   restoreBackup,
+  runMutualSyncCycle,
+  updateInstalledPlugins,
 } from "./sync-core.mjs";
-
-export interface SettingsReader {
-  read(): Promise<
-    | { status: "ready"; values: FleetSyncSettings }
-    | { status: Exclude<string, "ready">; values?: undefined }
-  >;
-}
-
-async function resolveSettingsOptions(settings: SettingsReader): Promise<RuntimeSyncOptions> {
-  const state = await settings.read();
-  const values: FleetSyncSettings =
-    state.status === "ready" && state.values ? state.values : DEFAULT_FLEET_SYNC_SETTINGS;
-  return {
-    repoPath: values.repoPath || undefined,
-    repoUrl: values.repoUrl || undefined,
-    cliPath: values.cliPath || undefined,
-  };
-}
 
 export async function handleInspect(
   input: { fetch?: boolean },
-  settings: SettingsReader,
+  scheduler: FleetSyncScheduler,
 ) {
-  const opts = await resolveSettingsOptions(settings);
-  return inspectHost(opts, Boolean(input.fetch));
+  const values = await scheduler.readSettings();
+  const res = await inspectHost(toRuntimeOptions(values), Boolean(input.fetch));
+  return scheduler.decorateInspect(res, values);
 }
 
-export async function handleCloneOrPull(settings: SettingsReader) {
-  const opts = await resolveSettingsOptions(settings);
-  return cloneOrPullRepo(opts);
+export async function handleCloneOrPull(scheduler: FleetSyncScheduler) {
+  return scheduler.withLock(async () => {
+    const values = await scheduler.readSettings();
+    const res = await cloneOrPullRepo(toRuntimeOptions(values));
+    return {
+      ...res,
+      inspect: scheduler.decorateInspect(res.inspect, values),
+    };
+  });
 }
 
 export async function handleApply(
   input: { pullFirst?: boolean },
-  settings: SettingsReader,
+  scheduler: FleetSyncScheduler,
 ) {
-  const opts = await resolveSettingsOptions(settings);
-  return applySync(opts, { pullFirst: Boolean(input.pullFirst) });
-}
-
-export async function handleExportAndPush(
-  input: { push?: boolean; commitMessage?: string },
-  settings: SettingsReader,
-) {
-  const opts = await resolveSettingsOptions(settings);
-  return exportAndPush(opts, {
-    push: input.push,
-    commitMessage: input.commitMessage,
+  return scheduler.withLock(async () => {
+    const values = await scheduler.readSettings();
+    const res = await applySync(toRuntimeOptions(values), {
+      pullFirst: Boolean(input.pullFirst),
+    });
+    return {
+      ...res,
+      inspect: scheduler.decorateInspect(res.inspect, values),
+    };
   });
 }
 
-export async function handleListBackups(settings: SettingsReader) {
-  const opts = await resolveSettingsOptions(settings);
-  return { backups: listBackups(opts) };
+export async function handleExportAndPush(
+  input: { push?: boolean; commitMessage?: string; force?: boolean },
+  scheduler: FleetSyncScheduler,
+) {
+  return scheduler.withLock(async () => {
+    const values = await scheduler.readSettings();
+    const res = await exportAndPush(toRuntimeOptions(values), {
+      push: input.push,
+      commitMessage: input.commitMessage,
+      force: Boolean(input.force),
+    });
+    return {
+      ...res,
+      inspect: scheduler.decorateInspect(res.inspect, values),
+    };
+  });
+}
+
+export async function handleSyncNow(scheduler: FleetSyncScheduler) {
+  return scheduler.withLock(async () => {
+    const values = await scheduler.readSettings();
+    const res = await runMutualSyncCycle(toRuntimeOptions(values), {
+      allowPullApply: true,
+      allowExportPush: true,
+      reason: "manual",
+    });
+    return {
+      ...res,
+      inspect: scheduler.decorateInspect(res.inspect, values),
+    };
+  });
+}
+
+export async function handleUpdatePlugins(
+  input: { checkOnly?: boolean; includeSelf?: boolean },
+  scheduler: FleetSyncScheduler,
+) {
+  return scheduler.withLock(async () => {
+    const values = await scheduler.readSettings();
+    const res = await updateInstalledPlugins(toRuntimeOptions(values), {
+      checkOnly: Boolean(input.checkOnly),
+      includeSelf: input.includeSelf !== false,
+      detachedSelfUpdate: true,
+    });
+    return {
+      ...res,
+      inspect: scheduler.decorateInspect(res.inspect, values),
+    };
+  });
+}
+
+export async function handleListBackups(scheduler: FleetSyncScheduler) {
+  const values = await scheduler.readSettings();
+  return { backups: listBackups(toRuntimeOptions(values)) };
 }
 
 export async function handleRestoreBackup(
   input: { backupId: string },
-  settings: SettingsReader,
+  scheduler: FleetSyncScheduler,
 ) {
-  const opts = await resolveSettingsOptions(settings);
-  return restoreBackup(input.backupId, opts);
+  return scheduler.withLock(async () => {
+    const values = await scheduler.readSettings();
+    const res = await restoreBackup(input.backupId, toRuntimeOptions(values));
+    return {
+      ...res,
+      inspect: scheduler.decorateInspect(res.inspect, values),
+    };
+  });
 }

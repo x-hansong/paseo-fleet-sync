@@ -6,6 +6,8 @@ import {
   inspectHost,
   listBackups,
   restoreBackup,
+  runMutualSyncCycle,
+  updateInstalledPlugins,
 } from "./sync-core.mjs";
 
 function parseArgs(argv) {
@@ -17,6 +19,11 @@ function parseArgs(argv) {
     fetch: false,
     pullFirst: false,
     push: true,
+    allowPull: true,
+    allowPush: true,
+    force: false,
+    checkOnly: false,
+    includeSelf: true,
     commitMessage: "",
     backupId: "",
   };
@@ -37,8 +44,17 @@ function parseArgs(argv) {
       flags.fetch = true;
     } else if (token === "--pull") {
       flags.pullFirst = true;
+    } else if (token === "--no-pull") {
+      flags.allowPull = false;
     } else if (token === "--no-push") {
       flags.push = false;
+      flags.allowPush = false;
+    } else if (token === "--force") {
+      flags.force = true;
+    } else if (token === "--check") {
+      flags.checkOnly = true;
+    } else if (token === "--no-self") {
+      flags.includeSelf = false;
     } else if (token === "--message" || token === "-m") {
       flags.commitMessage = args.shift() || "";
     } else if (token === "--help" || token === "-h") {
@@ -59,19 +75,21 @@ Usage:
   node server/cli.mjs <command> [options]
 
 Commands:
-  inspect [--fetch]                 Show host status, repo status, and pending diff
-  pull                              Clone config repo if missing, or git pull --ff-only
-  apply [--pull]                    Backup, converge plugins & settings, reload changed plugins
-  export [--no-push] [-m <msg>]     Export current host plugins & settings to repo and push
-  backups                           List local backup snapshots
-  restore <backupId>                Restore settings and plugin enabled states from backup
+  inspect [--fetch]                     Show host status, repo status, and pending diff
+  sync [--no-pull] [--no-push]          Run one 3-way mutual sync cycle (safe pull/apply or export/push)
+  pull                                  Clone config repo if missing, or git pull --ff-only
+  apply [--pull]                        Backup, converge plugins & settings, reload changed plugins
+  export [--no-push] [--force] [-m msg] Export current host plugins & settings to repo and push
+  update-plugins [--check] [--no-self]  Check or update all enabled managed plugins on this host
+  backups                               List local backup snapshots
+  restore <backupId>                    Restore settings and plugin enabled states from backup
 
 Options:
-  --repo <path>                     Local sync config repo path (default: ~/.config/paseo/sync-config)
-  --url <git-url>                   Git remote URL when cloning
-  --cli <path>                      Explicit path to paseo CLI binary
-  --paseo-home <path>               Override PASEO_HOME
-  --json                            Print raw JSON output
+  --repo <path>                         Local sync config repo path (default: ~/.config/paseo/sync-config)
+  --url <git-url>                       Git remote URL when cloning
+  --cli <path>                          Explicit path to paseo CLI binary
+  --paseo-home <path>                   Override PASEO_HOME
+  --json                                Print raw JSON output
 `);
 }
 
@@ -79,6 +97,11 @@ function printInspect(res) {
   console.log(`Host:   ${res.host.hostname} (CLI ${res.host.cliVersion || "?"} / Daemon ${res.host.daemonVersion || "?"})`);
   console.log(`Home:   ${res.host.paseoHome}`);
   console.log(`Repo:   ${res.repo.repoPath} (${res.repo.branch || "uninitialized"} @ ${res.repo.headCommit || "-"})`);
+  if (res.autoSync) {
+    console.log(
+      `Sync:   baseline=${res.autoSync.baselineCommit || "-"} localChanged=${res.autoSync.localChangesDetected} lastOutcome=${res.autoSync.lastOutcome}`,
+    );
+  }
   if (res.repo.dirty) {
     console.log(`Dirty:  ${res.repo.dirtyFiles.join(", ")}`);
   }
@@ -115,6 +138,25 @@ async function main() {
     return;
   }
 
+  if (command === "sync") {
+    const res = await runMutualSyncCycle(opts, {
+      allowPullApply: flags.allowPull,
+      allowExportPush: flags.allowPush,
+      reason: "cli",
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`[${res.outcome}] ${res.message}`);
+      for (const step of res.steps) {
+        console.log(`  [${step.ok ? "OK" : "FAIL"}] ${step.step}: ${step.detail}`);
+      }
+      console.log(`Pending changes: ${res.inspect.pendingChangesCount}`);
+    }
+    if (!res.ok) process.exit(1);
+    return;
+  }
+
   if (command === "pull") {
     const res = await cloneOrPullRepo(opts);
     if (flags.json) {
@@ -145,6 +187,7 @@ async function main() {
   if (command === "export") {
     const res = await exportAndPush(opts, {
       push: flags.push,
+      force: flags.force,
       commitMessage: flags.commitMessage,
     });
     if (flags.json) {
@@ -156,6 +199,24 @@ async function main() {
         for (const f of res.changedFiles) console.log(`  ${f}`);
       }
     }
+    return;
+  }
+
+  if (command === "update-plugins") {
+    const res = await updateInstalledPlugins(opts, {
+      checkOnly: flags.checkOnly,
+      includeSelf: flags.includeSelf,
+      detachedSelfUpdate: false,
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(res.message);
+      for (const item of res.items) {
+        console.log(`  [${item.status.toUpperCase().padEnd(9)}] ${item.id} — ${item.detail}`);
+      }
+    }
+    if (!res.ok) process.exit(1);
     return;
   }
 
