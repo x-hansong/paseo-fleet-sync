@@ -196,7 +196,7 @@ export const exportAndPushRpc = defineRpc({
 });
 
 export const syncNowRpc = defineRpc({
-  name: "fleet.syncNow",
+  name: "fleet.sync",
   input: z.object({}),
   output: z.object({
     ok: z.boolean(),
@@ -209,7 +209,7 @@ export const syncNowRpc = defineRpc({
 });
 
 export const updatePluginsRpc = defineRpc({
-  name: "fleet.updatePlugins",
+  name: "fleet.update-plugins",
   input: z.object({
     checkOnly: z.boolean().optional(),
     includeSelf: z.boolean().optional(),

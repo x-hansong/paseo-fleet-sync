@@ -16,7 +16,7 @@ Works both as a **native Paseo plugin** (desktop / web / mobile with host picker
 - **Plugin convergence & manual updates**:
   - Ensures every plugin in `manifest.plugins.enabled` is installed and enabled (and migrates local directory installs to Git when declared as `github:` / `git:`).
   - Ensures every plugin in `manifest.plugins.disabled` is disabled if present (and never installs missing disabled plugins).
-  - Includes a manual **Update All Plugins** action (`fleet.updatePlugins` / `update-plugins`) that updates all enabled managed plugins and safely schedules detached self-updates for `paseo-fleet-sync`.
+  - Includes a manual **Update All Plugins** action (`fleet.update-plugins` / `update-plugins`) that updates all enabled managed plugins and safely schedules detached self-updates for `paseo-fleet-sync`.
 - **Settings sync**:
   - Syncs `$PASEO_HOME/plugin-settings/<plugin-id>/*.json` for enabled plugins with canonical JSON diffing and explicit `excludePlugins` / `excludeFiles` filters.
   - Syncs external plugin configs (such as `~/.config/paseo/prompt-manager.json`) with `{{HOME}}` templating.
