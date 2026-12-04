@@ -12,6 +12,7 @@ import {
   expandHome,
   hasPluginUpdateAvailable,
   inspectExternalGitRepos,
+  isUnsyncableLocalDirectoryPlugin,
   syncExternalGitRepos,
 } from "../server/sync-core.mjs";
 
@@ -673,6 +674,52 @@ test("externalGitRepos clones missing/empty dirs, fast-forward pulls updates, an
     });
     assert.equal(nonEmptyPlan[0].action, "skip");
     assert.equal(fs.readFileSync(path.join(nonEmptyTarget, "manual.md"), "utf8"), "# Manual\n");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("local directory plugins without origin remote are skipped cleanly until origin or manifest spec exists", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-fleet-sync-localdev-"));
+  const homeDir = path.join(tmp, "home");
+  const paseoHome = path.join(homeDir, ".paseo");
+  const devPluginDir = path.join(tmp, "dev-plugin");
+  fs.mkdirSync(paseoHome, { recursive: true });
+  fs.mkdirSync(devPluginDir, { recursive: true });
+
+  try {
+    execFileSync("git", ["init", "-b", "main"], { cwd: devPluginDir, stdio: "pipe" });
+
+    const devPlugin = {
+      id: "dev-local-plugin",
+      enabled: true,
+      status: "running",
+      installation: { identity: { kind: "directory", path: devPluginDir } },
+    };
+    const manifest = {
+      schemaVersion: 1,
+      selfPluginId: "paseo-fleet-sync",
+      plugins: { enabled: [], disabled: [] },
+      settings: { pluginSettings: { excludePlugins: ["paseo-fleet-sync"], excludeFiles: [] }, externalFiles: [] },
+    };
+
+    // 1. No origin remote and not in manifest -> skipped cleanly.
+    assert.equal(isUnsyncableLocalDirectoryPlugin(devPlugin, new Map()), true);
+    const snapBefore = computeLocalSnapshot(manifest, [devPlugin], { paseoHome, homeDir });
+    assert.deepEqual(snapBefore.snapshot.plugins.enabled, []);
+
+    // 2. Explicitly listed in manifest.plugins.enabled -> not skipped.
+    const prevMap = new Map([["dev-local-plugin", { id: "dev-local-plugin", installSpec: "github:me/dev-plugin" }]]);
+    assert.equal(isUnsyncableLocalDirectoryPlugin(devPlugin, prevMap), false);
+
+    // 3. Once origin remote is added -> included automatically.
+    execFileSync("git", ["remote", "add", "origin", "git@github.com:me/dev-plugin.git"], {
+      cwd: devPluginDir,
+      stdio: "pipe",
+    });
+    assert.equal(isUnsyncableLocalDirectoryPlugin(devPlugin, new Map()), false);
+    const snapAfter = computeLocalSnapshot(manifest, [devPlugin], { paseoHome, homeDir });
+    assert.deepEqual(snapAfter.snapshot.plugins.enabled, ["dev-local-plugin"]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

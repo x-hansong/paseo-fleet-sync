@@ -1,6 +1,6 @@
 {
   "name": "paseo-fleet-sync",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "description": "Synchronize Paseo plugins and plugin settings across multiple hosts using a private Git repository.",
   "license": "MIT",
@@ -11,7 +11,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "cli": "node server/cli.mjs",
-    "test": "node --test tests/sync-core.test.mjs"
+    "test": "node --test tests/sync-core.test.mjs",
+    "check": "node -e 'const fs=require(\"node:fs\"),{execFileSync}=require(\"node:child_process\");const s=\"../paseo-plugin/scripts/check-plugin.mjs\";if(fs.existsSync(s)){execFileSync(process.execPath,[s,\".\"],{stdio:\"inherit\"});}else{execFileSync(\"npm\",[\"run\",\"typecheck\"],{stdio:\"inherit\"});execFileSync(\"npm\",[\"test\"],{stdio:\"inherit\"});}'"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.18.2",

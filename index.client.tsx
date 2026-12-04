@@ -1,20 +1,6 @@
-import type {
-  PluginClientContext,
-  PluginSidebarItemProps,
-} from "@getpaseo/plugin/client";
-import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { FleetSyncSettingsScreen } from "./client/settings-screen";
+import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { createFleetSyncSettingsScreen } from "./client/settings-screen";
 import { createFleetSyncScreen } from "./client/sync-screen";
-
-function FleetSyncSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
-  return (
-    <SidebarRow
-      icon="RefreshCw"
-      active={currentScreen?.screenId === "fleet-sync"}
-      onPress={() => openScreen({ screenId: "fleet-sync" })}
-    />
-  );
-}
 
 export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
@@ -30,19 +16,13 @@ export default function contribute(client: PluginClientContext) {
   );
 
   cleanups.push(
-    client.addSidebarHeaderItem({
-      id: "fleet-sync-nav",
-      title: "Fleet Sync",
-      Component: FleetSyncSidebarItem,
-    }),
-  );
-
-  cleanups.push(
     client.addSettingsScreen({
       id: "fleet-sync-settings",
       title: "Fleet Sync",
       icon: "RefreshCw",
-      Component: FleetSyncSettingsScreen,
+      Component: createFleetSyncSettingsScreen(() =>
+        client.openScreen({ screenId: "fleet-sync" }),
+      ),
     }),
   );
 

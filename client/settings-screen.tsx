@@ -20,7 +20,21 @@ import {
 } from "../shared/settings";
 import { useFleetSyncI18n } from "./i18n";
 
-export function FleetSyncSettingsScreen({ theme, layout }: PluginSurfaceProps) {
+export function createFleetSyncSettingsScreen(onOpenSyncScreen?: () => void) {
+  return function FleetSyncSettingsScreen(props: PluginSurfaceProps) {
+    return <FleetSyncSettingsScreenInner {...props} onOpenSyncScreen={onOpenSyncScreen} />;
+  };
+}
+
+export function FleetSyncSettingsScreen(props: PluginSurfaceProps) {
+  return <FleetSyncSettingsScreenInner {...props} />;
+}
+
+function FleetSyncSettingsScreenInner({
+  theme,
+  layout,
+  onOpenSyncScreen,
+}: PluginSurfaceProps & { onOpenSyncScreen?: () => void }) {
   const state = useSettings(fleetSyncSettings);
   const { t } = useFleetSyncI18n();
   const toast = useToast();
@@ -92,6 +106,19 @@ export function FleetSyncSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         alignSelf: "center",
       }}
     >
+      {onOpenSyncScreen ? (
+        <SettingsSection title={t("title")}>
+          <SettingsCard>
+            <SettingsAction
+              label={t("openSyncConsoleLabel")}
+              hint={t("openSyncConsoleHint")}
+              actionLabel={t("openSyncConsoleBtn")}
+              onPress={onOpenSyncScreen}
+            />
+          </SettingsCard>
+        </SettingsSection>
+      ) : null}
+
       <SettingsSection title={t("settingsSectionAutoSync")}>
         <SettingsCard>
           <SettingsSwitch

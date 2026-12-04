@@ -812,9 +812,54 @@ export function computeDiffPlans(manifest, installedPlugins, ctx) {
  * @param {any[]} installedPlugins
  * @param {{ paseoHome: string; homeDir: string; syncPluginRevisions?: boolean; overrideSelfRevision?: string | null }} ctx
  */
+/**
+ * Check synchronously whether a directory-installed plugin lacks a configured git `origin` remote
+ * and is not already tracked in `manifest.plugins.enabled`. Such local-only dev plugins cannot
+ * yet be installed on other hosts and should be skipped rather than aborting Fleet Sync.
+ * @param {any} plugin
+ * @param {Map<string, any>} prevEnabledById
+ */
+export function isUnsyncableLocalDirectoryPlugin(plugin, prevEnabledById) {
+  if (!plugin?.id) return false;
+  if (prevEnabledById?.get(plugin.id)?.installSpec) return false;
+  const identity = plugin.installation?.identity;
+  if (identity?.kind !== "directory" || !identity?.path) return false;
+
+  const dirPath = String(identity.path);
+  const dotGit = path.join(dirPath, ".git");
+  if (!fs.existsSync(dotGit)) return true;
+
+  try {
+    let gitConfigPath = path.join(dotGit, "config");
+    const stat = fs.statSync(dotGit);
+    if (stat.isFile()) {
+      const content = fs.readFileSync(dotGit, "utf8");
+      const match = content.match(/^gitdir:\s*(.+)$/m);
+      if (!match) return true;
+      const gitDir = path.resolve(dirPath, match[1].trim());
+      const commonDirFile = path.join(gitDir, "commondir");
+      const resolvedGitDir = fs.existsSync(commonDirFile)
+        ? path.resolve(gitDir, fs.readFileSync(commonDirFile, "utf8").trim())
+        : gitDir;
+      gitConfigPath = path.join(resolvedGitDir, "config");
+    }
+    if (!fs.existsSync(gitConfigPath)) return true;
+    const cfg = fs.readFileSync(gitConfigPath, "utf8");
+    const originSection = cfg.match(/\[remote\s+"origin"\]([\s\S]*?)(?:\n\[|$)/);
+    if (!originSection) return true;
+    const urlMatch = originSection[1].match(/^\s*url\s*=\s*(.+)$/m);
+    return !urlMatch || !urlMatch[1].trim();
+  } catch {
+    return true;
+  }
+}
+
 export function computeLocalSnapshot(manifest, installedPlugins, ctx) {
   const selfId = manifest.selfPluginId || DEFAULT_SELF_PLUGIN_ID;
   const syncPluginRevisions = ctx.syncPluginRevisions !== false;
+  const prevEnabledById = new Map(
+    (manifest.plugins?.enabled ?? []).map((p) => [p.id, p]),
+  );
   const enabledIds = [];
   const disabledSet = new Set(manifest.plugins?.disabled ?? []);
   const enabledIdSet = new Set();
@@ -829,6 +874,9 @@ export function computeLocalSnapshot(manifest, installedPlugins, ctx) {
       continue;
     }
     if (plugin.enabled) {
+      if (isUnsyncableLocalDirectoryPlugin(plugin, prevEnabledById)) {
+        continue;
+      }
       enabledIds.push(plugin.id);
       enabledIdSet.add(plugin.id);
       disabledSet.delete(plugin.id);
@@ -2105,11 +2153,19 @@ async function deriveInstallSpec(plugin, prevById, env) {
     };
   }
   if (identity?.kind === "directory" && identity?.path) {
-    const remoteRes = await runCmd("git", ["-C", identity.path, "remote", "get-url", "origin"], {
-      env,
-      timeoutMs: 10_000,
-    });
-    const remote = remoteRes.stdout.trim();
+    let remote = "";
+    try {
+      const remoteRes = await runCmd("git", ["-C", identity.path, "remote", "get-url", "origin"], {
+        env,
+        timeoutMs: 10_000,
+      });
+      remote = remoteRes.stdout.trim();
+    } catch {
+      return null;
+    }
+    if (!remote) {
+      return null;
+    }
     const ghMatch = remote.match(
       /(?:github\.com[:/])([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/,
     );
@@ -2244,9 +2300,15 @@ export async function exportAndPush(rawOpts = {}, exportOpts = {}) {
       continue;
     }
     if (plugin.enabled) {
+      const spec = await deriveInstallSpec(plugin, prevEnabledById, env);
+      if (!spec) {
+        logInfo(
+          `Skipping local-only directory plugin "${plugin.id}" (${plugin.installation?.identity?.path || "unknown path"}): no git origin remote configured.`,
+        );
+        continue;
+      }
       enabledIdSet.add(plugin.id);
       disabledSet.delete(plugin.id);
-      const spec = await deriveInstallSpec(plugin, prevEnabledById, env);
       const rev = opts.syncPluginRevisions ? getInstalledRevision(plugin) : null;
       enabledEntries.push(rev ? { ...spec, revision: rev } : spec);
     } else {

@@ -4,7 +4,7 @@ Fleet Sync keeps enabled plugins, disabled plugins, and whitelisted plugin setti
 
 ## How it works
 
-Each Paseo daemon reads and writes the same declarative `manifest.json` and settings templates in your private Git repository. Client surfaces (desktop, web, and mobile) share a single sidebar screen with Paseo's built-in host picker so you can inspect, sync, export, update plugins, or roll back any connected host.
+Each Paseo daemon reads and writes the same declarative `manifest.json` and settings templates in your private Git repository. Client surfaces (desktop, web, and mobile) share a single console screen with Paseo's built-in host picker (accessible via Command Center or Settings > Plugins > Fleet Sync) so you can inspect, sync, export, update plugins, or roll back any connected host.
 
 Each host stores a local 3-way sync baseline under `~/.local/state/paseo-fleet-sync/sync-state.json`. When background sync runs (30 seconds after daemon startup and on the configured interval):
 
@@ -21,7 +21,7 @@ Fleet Sync can also keep declared external Git repositories (`settings.externalG
 1. Create a private Git repository containing `manifest.json` and your settings files, and ensure each participating host has Git read/write access to it.
 2. Open Settings > Plugins > Fleet Sync on each host to configure the Git remote URL, optional local repo path (defaults to `~/.config/paseo/sync-config`), auto-pull and auto-push toggles, and check interval.
 3. If your daemon runs in a GUI environment whose `PATH` does not include `paseo`, set the absolute CLI path in plugin settings.
-4. Open Fleet Sync from the sidebar and run Sync Now or Pull & Apply to initialize the local baseline.
+4. Open Fleet Sync from the Command Center (`Open Fleet Sync`) or via Settings > Plugins > Fleet Sync, and run Sync Now or Pull & Apply to initialize the local baseline.
 
 ## Capabilities, data, and limits
 
