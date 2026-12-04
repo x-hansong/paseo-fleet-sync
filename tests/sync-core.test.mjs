@@ -5,15 +5,23 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  buildExportedAgentProfilesPayload,
   canonicalizeContent,
   computeDiffPlans,
   computeLocalSnapshot,
   decideMutualSyncAction,
+  evaluateLocalBaseline,
   expandHome,
   hasPluginUpdateAvailable,
   inspectExternalGitRepos,
   isUnsyncableLocalDirectoryPlugin,
+  mergeAgentProfiles,
+  normalizeAgentProfile,
+  readPaseoConfigStrict,
+  resolveRepoContainedPath,
   syncExternalGitRepos,
+  writeFileAtomic,
+  writeSyncState,
 } from "../server/sync-core.mjs";
 
 test("expandHome expands {{HOME}} and leading tilde", () => {
@@ -720,6 +728,339 @@ test("local directory plugins without origin remote are skipped cleanly until or
     assert.equal(isUnsyncableLocalDirectoryPlugin(devPlugin, new Map()), false);
     const snapAfter = computeLocalSnapshot(manifest, [devPlugin], { paseoHome, homeDir });
     assert.deepEqual(snapAfter.snapshot.plugins.enabled, ["dev-local-plugin"]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("selective agentProfiles sync diffs by name, preserves local IDs and host-only profiles, and hashes deterministically", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-fleet-sync-profiles-"));
+  const homeA = path.join(tmp, "home-a");
+  const homeB = path.join(tmp, "home-b");
+  const paseoA = path.join(homeA, ".paseo");
+  const paseoB = path.join(homeB, ".paseo");
+  const repoPath = path.join(tmp, "repo");
+
+  try {
+    fs.mkdirSync(paseoA, { recursive: true });
+    fs.mkdirSync(paseoB, { recursive: true });
+    fs.mkdirSync(path.join(repoPath, "settings"), { recursive: true });
+
+    const manifest = {
+      schemaVersion: 1,
+      selfPluginId: "paseo-fleet-sync",
+      plugins: { enabled: [], disabled: [] },
+      settings: {
+        pluginSettings: { excludePlugins: ["paseo-fleet-sync"], excludeFiles: [] },
+        externalFiles: [],
+        agentProfiles: {
+          repoPath: "settings/agent-profiles.json",
+          mergeMode: "merge-by-name",
+          excludeNames: ["Local Only"],
+        },
+      },
+    };
+
+    const repoProfiles = [
+      {
+        id: "agent_profile_linux_sol",
+        name: "Sol-cc",
+        provider: "claude",
+        model: "codex/gpt-6.2-sol",
+        modeId: "bypassPermissions",
+        thinkingOptionId: "medium",
+        notes: "只读杂活与耗时监控",
+      },
+      {
+        id: "agent_profile_linux_astra",
+        name: "Astra-cc",
+        provider: "claude",
+        model: "codex/gpt-6.2-astra",
+        modeId: "bypassPermissions",
+        thinkingOptionId: "medium",
+        notes: "只读审查与诊断",
+      },
+    ];
+
+    fs.writeFileSync(
+      path.join(repoPath, "settings", "agent-profiles.json"),
+      JSON.stringify({ version: 1, profiles: repoProfiles }, null, 2),
+    );
+
+    // Host A already has Sol-cc with a DIFFERENT local ID and empty notes, plus a Mac-only profile and an excluded profile.
+    const hostAProfiles = [
+      {
+        id: "agent_profile_mac_sol_different_id",
+        name: "Sol-cc",
+        provider: "claude",
+        model: "codex/gpt-6.2-sol",
+        modeId: "bypassPermissions",
+        thinkingOptionId: "medium",
+        options: null,
+      },
+      {
+        id: "agent_profile_mac_local",
+        name: "Mac MLX",
+        provider: "opencode",
+        model: "local/mlx",
+      },
+      {
+        id: "agent_profile_excluded",
+        name: "Local Only",
+        provider: "codex",
+        model: "local-test",
+      },
+    ];
+    fs.writeFileSync(
+      path.join(paseoA, "config.json"),
+      JSON.stringify({ version: 1, daemon: { listen: "127.0.0.1:6767", agentProfiles: hostAProfiles } }, null, 2),
+      { mode: 0o600 },
+    );
+
+    // 1. Diff detects update on Sol-cc (notes) and create on Astra-cc; excludes/ignores local-only profiles.
+    const diffBefore = computeDiffPlans(manifest, [], {
+      repoPath,
+      paseoHome: paseoA,
+      homeDir: homeA,
+      syncAgentProfiles: true,
+    });
+    const byName = Object.fromEntries(diffBefore.agentProfilesPlan.map((p) => [p.name, p]));
+    assert.equal(byName["Sol-cc"]?.action, "update");
+    assert.match(byName["Sol-cc"]?.detail ?? "", /notes/);
+    assert.equal(byName["Astra-cc"]?.action, "create");
+
+    // 2. Opting out via syncAgentProfiles: false produces empty plan.
+    const diffDisabled = computeDiffPlans(manifest, [], {
+      repoPath,
+      paseoHome: paseoA,
+      homeDir: homeA,
+      syncAgentProfiles: false,
+    });
+    assert.equal(diffDisabled.agentProfilesPlan.length, 0);
+
+    // 3. Merge preserves Host A's local ID for Sol-cc, keeps Mac MLX & Local Only, and appends Astra-cc.
+    const { nextProfiles, changedCount } = mergeAgentProfiles(
+      hostAProfiles,
+      repoProfiles,
+      manifest.settings.agentProfiles,
+    );
+    assert.equal(changedCount, 2);
+    const mergedSol = nextProfiles.find((p) => p.name === "Sol-cc");
+    assert.equal(mergedSol?.id, "agent_profile_mac_sol_different_id");
+    assert.equal(mergedSol?.notes, "只读杂活与耗时监控");
+    assert.ok(nextProfiles.find((p) => p.name === "Mac MLX"));
+    assert.ok(nextProfiles.find((p) => p.name === "Local Only"));
+    const mergedAstra = nextProfiles.find((p) => p.name === "Astra-cc");
+    assert.equal(mergedAstra?.id, "agent_profile_linux_astra");
+
+    // Write back with writeFileAtomic and confirm 0o600 mode preserved + diff is now all OK.
+    const cfgPathA = path.join(paseoA, "config.json");
+    writeFileAtomic(
+      cfgPathA,
+      JSON.stringify({ version: 1, daemon: { listen: "127.0.0.1:6767", agentProfiles: nextProfiles } }, null, 2) + "\n",
+    );
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(cfgPathA).mode & 0o777, 0o600);
+    }
+
+    const diffAfter = computeDiffPlans(manifest, [], {
+      repoPath,
+      paseoHome: paseoA,
+      homeDir: homeA,
+      syncAgentProfiles: true,
+    });
+    assert.equal(diffAfter.agentProfilesPlan.every((p) => p.action === "ok"), true);
+
+    // 4. Export reuses existing repo IDs for matching names (no cross-host ID churn) and omits excluded profiles.
+    const exported = buildExportedAgentProfilesPayload(
+      nextProfiles,
+      repoProfiles,
+      manifest.settings.agentProfiles,
+    );
+    assert.equal(exported.profiles.find((p) => p.name === "Sol-cc")?.id, "agent_profile_linux_sol");
+    assert.equal(exported.profiles.some((p) => p.name === "Local Only"), false);
+
+    // 5. Snapshot hash matches across hosts even when local profile IDs and ordering differ.
+    const hostBProfiles = [
+      { ...normalizeAgentProfile(mergedAstra, { includeId: false }), id: "brand_new_id_1" },
+      { ...normalizeAgentProfile(nextProfiles.find((p) => p.name === "Mac MLX"), { includeId: false }), id: "brand_new_id_2" },
+      { ...normalizeAgentProfile(mergedSol, { includeId: false }), id: "brand_new_id_3" },
+    ];
+    fs.writeFileSync(
+      path.join(paseoB, "config.json"),
+      JSON.stringify({ version: 1, daemon: { agentProfiles: hostBProfiles } }),
+    );
+    const snapA = computeLocalSnapshot(manifest, [], { paseoHome: paseoA, homeDir: homeA, syncAgentProfiles: true });
+    const snapB = computeLocalSnapshot(manifest, [], { paseoHome: paseoB, homeDir: homeB, syncAgentProfiles: true });
+    assert.equal(snapA.hash, snapB.hash);
+    assert.equal(snapA.agentProfilesHash, snapB.agentProfilesHash);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("agentProfiles hardening: v2 baseline preservation, strict config validation, repo boundary, excludeNames ID guard, replace delete, and duplicate ordering", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-fleet-sync-hardening-"));
+  const homeDir = path.join(tmp, "home");
+  const paseoHome = path.join(homeDir, ".paseo");
+  const stateDir = path.join(tmp, "state");
+  const repoPath = path.join(tmp, "repo");
+  const outsideDir = path.join(tmp, "outside");
+
+  try {
+    fs.mkdirSync(paseoHome, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(path.join(repoPath, "settings"), { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    // 1. resolveRepoContainedPath rejects traversal, absolute paths, and symlink escapes
+    assert.throws(() => resolveRepoContainedPath(repoPath, "../outside/evil.json"), /escapes/i);
+    assert.throws(() => resolveRepoContainedPath(repoPath, "/etc/passwd"), /relative/i);
+    const symlinkDir = path.join(repoPath, "settings", "link-out");
+    fs.symlinkSync(outsideDir, symlinkDir);
+    assert.throws(
+      () => resolveRepoContainedPath(repoPath, "settings/link-out/pwn.json"),
+      /symlink/i,
+    );
+    assert.equal(
+      resolveRepoContainedPath(repoPath, "settings/agent-profiles.json"),
+      path.join(fs.realpathSync(repoPath), "settings", "agent-profiles.json"),
+    );
+
+    // 2. readPaseoConfigStrict rejects missing (when required), corrupt JSON, non-object daemon, array daemon, non-array agentProfiles
+    assert.throws(() => readPaseoConfigStrict(paseoHome, { requireExists: true }), /not found/i);
+    const cfgPath = path.join(paseoHome, "config.json");
+    fs.writeFileSync(cfgPath, "{bad json");
+    assert.throws(() => readPaseoConfigStrict(paseoHome), /Failed to parse/i);
+    fs.writeFileSync(cfgPath, JSON.stringify({ daemon: "oops" }));
+    assert.throws(() => readPaseoConfigStrict(paseoHome), /daemon must be a JSON object/i);
+    fs.writeFileSync(cfgPath, JSON.stringify({ daemon: [] }));
+    assert.throws(() => readPaseoConfigStrict(paseoHome), /daemon must be a JSON object/i);
+    fs.writeFileSync(cfgPath, JSON.stringify({ daemon: { agentProfiles: {} } }));
+    assert.throws(() => readPaseoConfigStrict(paseoHome), /agentProfiles must be an array/i);
+
+    // 3. v2 baseline remains intact across upgrade / syncAgentProfiles toggle so unpushed local plugin edits are never clobbered
+    fs.writeFileSync(cfgPath, JSON.stringify({ version: 1, daemon: { agentProfiles: [] } }));
+    const manifest = {
+      schemaVersion: 1,
+      selfPluginId: "paseo-fleet-sync",
+      plugins: { enabled: [], disabled: [] },
+      settings: {
+        pluginSettings: { excludePlugins: ["paseo-fleet-sync"], excludeFiles: [] },
+        externalFiles: [],
+        agentProfiles: {
+          repoPath: "settings/agent-profiles.json",
+          mergeMode: "replace",
+          excludeNames: ["Private"],
+        },
+      },
+    };
+    const oldPlugins = [{ id: "better-paseo", enabled: true }];
+    const baselineSnap = computeLocalSnapshot(manifest, oldPlugins, {
+      paseoHome,
+      homeDir,
+      syncPluginRevisions: true,
+      syncAgentProfiles: false,
+    });
+    // Simulate an existing v0.4.1 v2 baseline (no agentProfilesHash field)
+    writeSyncState(stateDir, {
+      version: 1,
+      baseline: {
+        commit: "abc1234",
+        shortCommit: "abc1234",
+        snapshotVersion: 2,
+        syncPluginRevisions: true,
+        snapshotHash: baselineSnap.hash,
+        recordedAt: new Date().toISOString(),
+      },
+      pendingApplyCommit: null,
+      pendingSelfRevision: null,
+      pendingDaemonReload: false,
+      lastRunAt: null,
+      lastOutcome: "in-sync",
+      lastMessage: null,
+      lastCommit: "abc1234",
+    });
+
+    // User enables another plugin locally BEFORE upgrading to v0.5.0
+    const modifiedPlugins = [
+      { id: "better-paseo", enabled: true },
+      { id: "paseo-ref-fork", enabled: true },
+    ];
+    const evalAfterUpgrade = evaluateLocalBaseline(stateDir, manifest, modifiedPlugins, {
+      paseoHome,
+      homeDir,
+      syncPluginRevisions: true,
+      syncAgentProfiles: true,
+    });
+    assert.equal(evalAfterUpgrade.hasBaseline, true);
+    assert.equal(evalAfterUpgrade.coreChanged, true);
+    assert.equal(evalAfterUpgrade.localChanged, true);
+
+    // 4. Manual pull (baselineCommitMatchesHead=false) + localChanged=true -> conflict (never overwrite remote)
+    assert.equal(
+      decideMutualSyncAction({
+        hasBaseline: true,
+        localChanged: true,
+        remoteChanged: false,
+        localRepoAhead: false,
+        pendingChangesCount: 1,
+        baselineCommitMatchesHead: false,
+        resumingInterruptedApply: false,
+        allowPullApply: true,
+        allowExportPush: true,
+      }).action,
+      "conflict",
+    );
+
+    // 5. excludeNames protects a local profile even when its ID matches a remote shared profile
+    const localWithExcludedSameId = [
+      { id: "shared_id_1", name: "Private", provider: "codex", model: "local-secret" },
+      { id: "extra_id_2", name: "ExtraOld", provider: "claude", model: "old" },
+      { id: "dup_1", name: "Work", provider: "claude", model: "first-model" },
+      { id: "dup_2", name: "WORK", provider: "claude", model: "second-model" },
+    ];
+    const remoteShared = [
+      { id: "shared_id_1", name: "Shared", provider: "codex", model: "remote-model" },
+      { id: "repo_work", name: "Work", provider: "claude", model: "first-model" },
+    ];
+    fs.writeFileSync(cfgPath, JSON.stringify({ version: 1, daemon: { agentProfiles: localWithExcludedSameId } }));
+    fs.writeFileSync(
+      path.join(repoPath, "settings", "agent-profiles.json"),
+      JSON.stringify({ version: 1, profiles: remoteShared }),
+    );
+
+    // Duplicate export keeps FIRST entry ("first-model"), matching import order
+    const exported = buildExportedAgentProfilesPayload(
+      localWithExcludedSameId,
+      null,
+      manifest.settings.agentProfiles,
+    );
+    assert.equal(exported.profiles.find((p) => p.name === "Work")?.model, "first-model");
+
+    // replace mode diff explicitly reports "delete" for ExtraOld, "create" for Shared (never touches Private)
+    const diff = computeDiffPlans(manifest, [], {
+      repoPath,
+      paseoHome,
+      homeDir,
+      syncAgentProfiles: true,
+    });
+    const planByName = Object.fromEntries(diff.agentProfilesPlan.map((p) => [p.name, p.action]));
+    assert.equal(planByName["Shared"], "create");
+    assert.equal(planByName["Work"], "ok");
+    assert.equal(planByName["ExtraOld"], "delete");
+    assert.equal(planByName["Private"], undefined);
+
+    const merged = mergeAgentProfiles(
+      localWithExcludedSameId,
+      remoteShared,
+      manifest.settings.agentProfiles,
+    );
+    // Private stays untouched; ExtraOld is deleted; Shared is created
+    const privateAfter = merged.nextProfiles.find((p) => p.name === "Private");
+    assert.equal(privateAfter?.model, "local-secret");
+    assert.equal(merged.nextProfiles.some((p) => p.name === "ExtraOld"), false);
+    assert.equal(merged.nextProfiles.some((p) => p.name === "Shared"), true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

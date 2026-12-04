@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
+  type AgentProfilePlanItem,
   type AutoSyncOutcome,
   type ExternalGitRepoPlanItem,
   type InspectResult,
@@ -115,6 +116,11 @@ function pluginTone(item: PluginPlanItem): "ok" | "warn" | "accent" {
 }
 
 function settingTone(item: SettingPlanItem): "ok" | "accent" {
+  return item.action === "ok" ? "ok" : "accent";
+}
+
+function profileTone(item: AgentProfilePlanItem): "ok" | "warn" | "accent" {
+  if (item.action === "delete") return "warn";
   return item.action === "ok" ? "ok" : "accent";
 }
 
@@ -740,6 +746,43 @@ export function createFleetSyncScreen(openSettings: () => void) {
             </View>
           ))}
         </View>
+
+        {/* Agent Profiles Sync Plan */}
+        {data.agentProfiles && data.agentProfiles.length > 0 && (
+          <View style={cardStyle}>
+            <Text style={{ color: colors.foreground, fontSize: 15, fontWeight: "700" }}>
+              {t("agentProfilesSection")} ({data.agentProfiles.length})
+            </Text>
+            {data.agentProfiles.map((item) => (
+              <View
+                key={item.name}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  paddingVertical: 6,
+                  borderTopWidth: 1,
+                  borderTopColor: colors.border,
+                  gap: 10,
+                }}
+              >
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                    {item.name}
+                  </Text>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                    {item.model ? `${item.provider}/${item.model}` : item.provider} · {item.detail}
+                  </Text>
+                </View>
+                <StatusBadge
+                  text={item.action.toUpperCase()}
+                  tone={profileTone(item)}
+                  colors={colors}
+                />
+              </View>
+            ))}
+          </View>
+        )}
 
         {/* External Git Repos */}
         {data.externalGitRepos && data.externalGitRepos.length > 0 && (

@@ -10,6 +10,7 @@ const execFileAsync = promisify(execFile);
 export const DEFAULT_SELF_PLUGIN_ID = "paseo-fleet-sync";
 export const DEFAULT_REPO_REL_PATH = path.join(".config", "paseo", "sync-config");
 export const DEFAULT_REPO_URL = "";
+export const DEFAULT_AGENT_PROFILES_REPO_PATH = "settings/agent-profiles.json";
 export const SNAPSHOT_SCHEMA_VERSION = 2;
 
 /**
@@ -210,10 +211,30 @@ export function canonicalizeContent(content, filePath) {
  * @param {string} targetPath
  * @param {string} content
  */
-export function writeFileAtomic(targetPath, content) {
+/**
+ * @param {string} targetPath
+ * @param {string} content
+ * @param {{ mode?: number }} [opts]
+ */
+export function writeFileAtomic(targetPath, content, opts = {}) {
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  let fileMode = typeof opts.mode === "number" ? opts.mode : null;
+  if (fileMode === null && fs.existsSync(targetPath)) {
+    try {
+      fileMode = fs.statSync(targetPath).mode & 0o777;
+    } catch {
+      fileMode = null;
+    }
+  }
   const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmpPath, content, "utf8");
+  fs.writeFileSync(tmpPath, content, fileMode !== null ? { encoding: "utf8", mode: fileMode } : "utf8");
+  if (fileMode !== null) {
+    try {
+      fs.chmodSync(tmpPath, fileMode);
+    } catch {
+      // Ignore chmod errors on platforms/filesystems that do not support POSIX modes.
+    }
+  }
   fs.renameSync(tmpPath, targetPath);
 }
 
@@ -260,7 +281,17 @@ export function resolveRuntimeOptions(opts = {}) {
     process.env.PASEO_SYNC_STATE ||
     path.join(homeDir, ".local", "state", "paseo-fleet-sync");
   const syncPluginRevisions = opts.syncPluginRevisions !== false;
-  return { homeDir, paseoHome, repoPath, repoUrl, cliPath, stateDir, syncPluginRevisions };
+  const syncAgentProfiles = opts.syncAgentProfiles !== false;
+  return {
+    homeDir,
+    paseoHome,
+    repoPath,
+    repoUrl,
+    cliPath,
+    stateDir,
+    syncPluginRevisions,
+    syncAgentProfiles,
+  };
 }
 
 /**
@@ -500,10 +531,354 @@ function shortRev(rev) {
 }
 
 /**
- * Compute desired plugin and setting plans without mutating anything.
+ * Resolve a relative path strictly inside repoPath, rejecting absolute paths,
+ * `..` traversal, and symlink escapes outside the repository root.
+ * @param {string} repoPath
+ * @param {string} relPath
+ */
+export function resolveRepoContainedPath(repoPath, relPath) {
+  const cleaned = String(relPath || "").trim();
+  if (!cleaned) {
+    throw new Error("Repository relative path cannot be empty");
+  }
+  if (path.isAbsolute(cleaned) || /^[A-Za-z]:[\\/]/.test(cleaned)) {
+    throw new Error(`Invalid repository path (must be relative): ${cleaned}`);
+  }
+  const normalized = path.posix.normalize(cleaned.replaceAll("\\", "/"));
+  if (normalized === ".." || normalized.startsWith("../") || normalized.includes("/../")) {
+    throw new Error(`Invalid repository path (escapes repo root): ${cleaned}`);
+  }
+
+  const resolvedRepo = fs.existsSync(repoPath)
+    ? fs.realpathSync(repoPath)
+    : path.resolve(repoPath);
+  const candidate = path.resolve(resolvedRepo, normalized);
+  const relFromRepo = path.relative(resolvedRepo, candidate);
+  if (!relFromRepo || relFromRepo === ".." || relFromRepo.startsWith(`..${path.sep}`) || path.isAbsolute(relFromRepo)) {
+    throw new Error(`Repository path escapes root: ${cleaned}`);
+  }
+
+  // Verify the deepest existing ancestor does not traverse through a symlink outside repoPath.
+  let probe = candidate;
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (fs.existsSync(probe)) {
+    const realProbe = fs.realpathSync(probe);
+    const probeRel = path.relative(resolvedRepo, realProbe);
+    if (probeRel === ".." || probeRel.startsWith(`..${path.sep}`) || path.isAbsolute(probeRel)) {
+      throw new Error(`Repository path traverses symlink outside root: ${cleaned}`);
+    }
+  }
+
+  return candidate;
+}
+
+/**
+ * Resolve selective agentProfiles sync configuration from manifest.json.
+ * @param {any} manifest
+ */
+export function resolveAgentProfilesSpec(manifest) {
+  const raw = manifest?.settings?.agentProfiles;
+  const enabled = raw?.enabled !== false;
+  const repoPath =
+    typeof raw?.repoPath === "string" && raw.repoPath.trim()
+      ? raw.repoPath.trim()
+      : DEFAULT_AGENT_PROFILES_REPO_PATH;
+  const mergeMode = raw?.mergeMode === "replace" ? "replace" : "merge-by-name";
+  const excludeNames = Array.isArray(raw?.excludeNames)
+    ? raw.excludeNames.map((n) => String(n).trim()).filter(Boolean)
+    : [];
+  return { enabled, repoPath, mergeMode, excludeNames };
+}
+
+/**
+ * Normalize a Paseo agent profile for deterministic cross-host comparison & export.
+ * Drops null/undefined/empty optional fields and sorts keys recursively.
+ * @param {any} raw
+ * @param {{ includeId?: boolean }} [opts]
+ * @returns {Record<string, any> | null}
+ */
+export function normalizeAgentProfile(raw, opts = {}) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  const provider = typeof raw.provider === "string" ? raw.provider.trim() : "";
+  if (!name || !provider) return null;
+
+  /** @type {Record<string, any>} */
+  const out = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (key === "id") continue;
+    if (val === undefined || val === null) continue;
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (!trimmed) continue;
+      out[key] = trimmed;
+      continue;
+    }
+    if (typeof val === "object" && !Array.isArray(val) && Object.keys(val).length === 0) {
+      continue;
+    }
+    out[key] = val;
+  }
+  out.name = name;
+  out.provider = provider;
+
+  if (opts.includeId && typeof raw.id === "string" && raw.id.trim()) {
+    out.id = raw.id.trim();
+  }
+  return /** @type {Record<string, any>} */ (sortJsonDeep(out));
+}
+
+/**
+ * Generate a deterministic fallback profile ID when an imported profile has no ID.
+ * @param {string} name
+ */
+function generateDeterministicProfileId(name) {
+  const hash = createHash("sha256").update(name.trim().toLowerCase(), "utf8").digest("hex").slice(0, 12);
+  return `agent_profile_sync_${hash}`;
+}
+
+/**
+ * Read and strictly validate $PASEO_HOME/config.json.
+ * Rejects malformed JSON, non-object root/daemon, or non-array daemon.agentProfiles.
+ * @param {string} paseoHome
+ * @param {{ requireExists?: boolean }} [opts]
+ * @returns {{ cfgPath: string; exists: boolean; cfg: Record<string, any> | null; agentProfiles: any[] }}
+ */
+export function readPaseoConfigStrict(paseoHome, opts = {}) {
+  const cfgPath = path.join(paseoHome, "config.json");
+  if (!fs.existsSync(cfgPath)) {
+    if (opts.requireExists) {
+      throw new Error(`Paseo config.json not found at ${cfgPath}`);
+    }
+    return { cfgPath, exists: false, cfg: null, agentProfiles: [] };
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+  } catch (err) {
+    throw new Error(
+      `Failed to parse Paseo config.json at ${cfgPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Invalid Paseo config.json at ${cfgPath}: root must be a JSON object`);
+  }
+  if (
+    parsed.daemon !== undefined &&
+    (parsed.daemon === null || typeof parsed.daemon !== "object" || Array.isArray(parsed.daemon))
+  ) {
+    throw new Error(`Invalid Paseo config.json at ${cfgPath}: daemon must be a JSON object`);
+  }
+  const rawProfiles = parsed.daemon?.agentProfiles;
+  if (rawProfiles !== undefined && !Array.isArray(rawProfiles)) {
+    throw new Error(
+      `Invalid Paseo config.json at ${cfgPath}: daemon.agentProfiles must be an array`,
+    );
+  }
+  return {
+    cfgPath,
+    exists: true,
+    cfg: parsed,
+    agentProfiles: Array.isArray(rawProfiles) ? rawProfiles : [],
+  };
+}
+
+/**
+ * Read daemon.agentProfiles from local $PASEO_HOME/config.json with strict validation.
+ * @param {string} paseoHome
+ * @param {{ requireExists?: boolean }} [opts]
+ * @returns {any[]}
+ */
+export function readLocalAgentProfiles(paseoHome, opts = {}) {
+  return readPaseoConfigStrict(paseoHome, opts).agentProfiles;
+}
+
+/**
+ * Read synced agent profiles from the config repository (null if file does not exist yet).
+ * @param {string} repoPath
+ * @param {{ repoPath: string }} spec
+ * @returns {Record<string, any>[] | null}
+ */
+export function readRepoAgentProfiles(repoPath, spec) {
+  const filePath = resolveRepoContainedPath(repoPath, spec.repoPath);
+  if (!fs.existsSync(filePath)) return null;
+  const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.profiles) ? parsed.profiles : [];
+  return list
+    .map((p) => normalizeAgentProfile(p, { includeId: true }))
+    .filter((p) => p !== null);
+}
+
+/**
+ * Return sorted list of fields that differ between two normalized (ID-stripped) agent profiles.
+ * @param {Record<string, any>} localNorm
+ * @param {Record<string, any>} repoNorm
+ * @returns {string[]}
+ */
+function diffAgentProfileFields(localNorm, repoNorm) {
+  const keys = new Set([...Object.keys(localNorm), ...Object.keys(repoNorm)]);
+  keys.delete("id");
+  const changed = [];
+  for (const key of [...keys].sort()) {
+    if (JSON.stringify(localNorm[key] ?? null) !== JSON.stringify(repoNorm[key] ?? null)) {
+      changed.push(key);
+    }
+  }
+  return changed;
+}
+
+/**
+ * Find an existing non-excluded local profile matching a repo profile
+ * (case-insensitive name first, then exact ID fallback).
+ * @param {any[]} localProfiles
+ * @param {Record<string, any>} repoProfile
+ * @param {Set<string>} excludedLower
+ */
+function findMatchingLocalProfileIndex(localProfiles, repoProfile, excludedLower = new Set()) {
+  const repoId = typeof repoProfile.id === "string" ? repoProfile.id.trim() : "";
+  const repoNameLower = String(repoProfile.name || "").trim().toLowerCase();
+  const isExcludedEntry = (entry) => {
+    const localName = typeof entry?.name === "string" ? entry.name.trim().toLowerCase() : "";
+    return Boolean(localName && excludedLower.has(localName));
+  };
+
+  if (repoNameLower) {
+    const byName = localProfiles.findIndex(
+      (p) =>
+        !isExcludedEntry(p) &&
+        typeof p?.name === "string" &&
+        p.name.trim().toLowerCase() === repoNameLower,
+    );
+    if (byName >= 0) return byName;
+  }
+  if (repoId) {
+    return localProfiles.findIndex(
+      (p) => !isExcludedEntry(p) && typeof p?.id === "string" && p.id.trim() === repoId,
+    );
+  }
+  return -1;
+}
+
+/**
+ * Merge repository agent profiles into a host's local daemon.agentProfiles array.
+ * Preserves existing local profile IDs, excluded local profiles, and (in merge-by-name mode) local-only profiles.
+ * @param {any[]} localRawProfiles
+ * @param {Record<string, any>[]} repoProfiles
+ * @param {{ mergeMode: string; excludeNames: string[] }} spec
+ */
+export function mergeAgentProfiles(localRawProfiles, repoProfiles, spec) {
+  const excludedLower = new Set((spec.excludeNames ?? []).map((n) => n.toLowerCase()));
+  const nextProfiles = localRawProfiles.map((p) =>
+    p && typeof p === "object" ? { ...p } : p,
+  );
+  const touchedIndices = new Set();
+  let changedCount = 0;
+
+  for (const repoProfile of repoProfiles) {
+    const repoNorm = normalizeAgentProfile(repoProfile, { includeId: false });
+    if (!repoNorm) continue;
+    const nameLower = String(repoNorm.name).toLowerCase();
+    if (excludedLower.has(nameLower)) continue;
+
+    const idx = findMatchingLocalProfileIndex(nextProfiles, repoProfile, excludedLower);
+    if (idx >= 0) {
+      touchedIndices.add(idx);
+      const existing = nextProfiles[idx];
+      const localNorm = normalizeAgentProfile(existing, { includeId: false });
+      if (!localNorm || JSON.stringify(localNorm) !== JSON.stringify(repoNorm)) {
+        const preservedId =
+          typeof existing?.id === "string" && existing.id.trim()
+            ? existing.id.trim()
+            : typeof repoProfile.id === "string" && repoProfile.id.trim()
+              ? repoProfile.id.trim()
+              : generateDeterministicProfileId(repoNorm.name);
+        nextProfiles[idx] = { id: preservedId, ...repoNorm };
+        changedCount += 1;
+      }
+    } else {
+      const assignedId =
+        typeof repoProfile.id === "string" && repoProfile.id.trim()
+          ? repoProfile.id.trim()
+          : generateDeterministicProfileId(repoNorm.name);
+      touchedIndices.add(nextProfiles.length);
+      nextProfiles.push({ id: assignedId, ...repoNorm });
+      changedCount += 1;
+    }
+  }
+
+  if (spec.mergeMode === "replace") {
+    const filtered = nextProfiles.filter((p, idx) => {
+      if (touchedIndices.has(idx)) return true;
+      const nameLower = typeof p?.name === "string" ? p.name.trim().toLowerCase() : "";
+      return nameLower ? excludedLower.has(nameLower) : false;
+    });
+    if (filtered.length !== nextProfiles.length) {
+      changedCount += nextProfiles.length - filtered.length;
+    }
+    return { nextProfiles: filtered, changedCount };
+  }
+
+  return { nextProfiles, changedCount };
+}
+
+/**
+ * Build deterministic settings/agent-profiles.json payload from local profiles,
+ * reusing existing repository IDs for matching profile names to prevent cross-host ID churn.
+ * Keeps the first occurrence when duplicate case-insensitive names exist (matching import order).
+ * @param {any[]} localRawProfiles
+ * @param {Record<string, any>[] | null} existingRepoProfiles
+ * @param {{ excludeNames: string[] }} spec
+ */
+export function buildExportedAgentProfilesPayload(localRawProfiles, existingRepoProfiles, spec) {
+  const excludedLower = new Set((spec.excludeNames ?? []).map((n) => n.toLowerCase()));
+  const repoIdByNameLower = new Map();
+  for (const rp of existingRepoProfiles ?? []) {
+    const nameLower = typeof rp?.name === "string" ? rp.name.trim().toLowerCase() : "";
+    const id = typeof rp?.id === "string" ? rp.id.trim() : "";
+    if (nameLower && id && !repoIdByNameLower.has(nameLower)) {
+      repoIdByNameLower.set(nameLower, id);
+    }
+  }
+
+  /** @type {Map<string, Record<string, any>>} */
+  const byNameLower = new Map();
+  for (const raw of localRawProfiles) {
+    const norm = normalizeAgentProfile(raw, { includeId: true });
+    if (!norm) continue;
+    const nameLower = String(norm.name).toLowerCase();
+    if (excludedLower.has(nameLower)) continue;
+    if (byNameLower.has(nameLower)) {
+      logInfo(`Skipping duplicate agentProfile name "${norm.name}" during export (keeping first entry)`);
+      continue;
+    }
+    const stableId =
+      repoIdByNameLower.get(nameLower) ||
+      (typeof norm.id === "string" && norm.id.trim()
+        ? norm.id.trim()
+        : generateDeterministicProfileId(norm.name));
+    byNameLower.set(nameLower, /** @type {Record<string, any>} */ (sortJsonDeep({ ...norm, id: stableId })));
+  }
+
+  const profiles = [...byNameLower.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([, profile]) => profile);
+
+  return {
+    version: 1,
+    profiles,
+  };
+}
+
+/**
+ * Compute desired plugin, setting, and agentProfile plans without mutating anything.
  * @param {any} manifest
  * @param {any[]} installedPlugins
- * @param {{ repoPath: string; paseoHome: string; homeDir: string; syncPluginRevisions?: boolean }} ctx
+ * @param {{ repoPath: string; paseoHome: string; homeDir: string; syncPluginRevisions?: boolean; syncAgentProfiles?: boolean }} ctx
  */
 export function computeDiffPlans(manifest, installedPlugins, ctx) {
   const selfId = manifest.selfPluginId || DEFAULT_SELF_PLUGIN_ID;
@@ -801,7 +1176,83 @@ export function computeDiffPlans(manifest, installedPlugins, ctx) {
     }
   }
 
-  return { pluginPlan, settingsPlan, extraInstalledPlugins };
+  // Selective agentProfiles plan (matches by name first then ID, ignores local ID differences)
+  const agentProfilesPlan = [];
+  const syncAgentProfiles = ctx.syncAgentProfiles !== false;
+  const profilesSpec = resolveAgentProfilesSpec(manifest);
+  if (syncAgentProfiles && profilesSpec.enabled) {
+    const repoProfiles = readRepoAgentProfiles(ctx.repoPath, profilesSpec);
+    if (repoProfiles !== null) {
+      const localProfiles = readLocalAgentProfiles(ctx.paseoHome);
+      const excludedLower = new Set(profilesSpec.excludeNames.map((n) => n.toLowerCase()));
+      const matchedLocalIndices = new Set();
+      for (const repoProfile of repoProfiles) {
+        const repoNorm = normalizeAgentProfile(repoProfile, { includeId: false });
+        if (!repoNorm) continue;
+        if (excludedLower.has(String(repoNorm.name).toLowerCase())) continue;
+
+        const idx = findMatchingLocalProfileIndex(localProfiles, repoProfile, excludedLower);
+        const provider = String(repoNorm.provider);
+        const model = typeof repoNorm.model === "string" ? repoNorm.model : null;
+        if (idx < 0) {
+          agentProfilesPlan.push({
+            name: String(repoNorm.name),
+            id: typeof repoProfile.id === "string" ? repoProfile.id : null,
+            provider,
+            model,
+            action: "create",
+            detail: `Create profile (${model ? `${provider}/${model}` : provider})`,
+          });
+        } else {
+          matchedLocalIndices.add(idx);
+          const existing = localProfiles[idx];
+          const localNorm = normalizeAgentProfile(existing, { includeId: false });
+          const changedFields = localNorm ? diffAgentProfileFields(localNorm, repoNorm) : ["all"];
+          if (changedFields.length > 0) {
+            agentProfilesPlan.push({
+              name: String(repoNorm.name),
+              id: typeof existing?.id === "string" ? existing.id : null,
+              provider,
+              model,
+              action: "update",
+              detail: `Update ${changedFields.join(", ")}`,
+            });
+          } else {
+            agentProfilesPlan.push({
+              name: String(repoNorm.name),
+              id: typeof existing?.id === "string" ? existing.id : null,
+              provider,
+              model,
+              action: "ok",
+              detail: `In sync (${model ? `${provider}/${model}` : provider})`,
+            });
+          }
+        }
+      }
+
+      if (profilesSpec.mergeMode === "replace") {
+        for (let idx = 0; idx < localProfiles.length; idx += 1) {
+          if (matchedLocalIndices.has(idx)) continue;
+          const local = localProfiles[idx];
+          const localNorm = normalizeAgentProfile(local, { includeId: false });
+          if (!localNorm) continue;
+          if (excludedLower.has(String(localNorm.name).toLowerCase())) continue;
+          const provider = String(localNorm.provider);
+          const model = typeof localNorm.model === "string" ? localNorm.model : null;
+          agentProfilesPlan.push({
+            name: String(localNorm.name),
+            id: typeof local?.id === "string" ? local.id : null,
+            provider,
+            model,
+            action: "delete",
+            detail: "Remove profile not in repository (replace mode)",
+          });
+        }
+      }
+    }
+  }
+
+  return { pluginPlan, settingsPlan, agentProfilesPlan, extraInstalledPlugins };
 }
 
 /**
@@ -857,6 +1308,7 @@ export function isUnsyncableLocalDirectoryPlugin(plugin, prevEnabledById) {
 export function computeLocalSnapshot(manifest, installedPlugins, ctx) {
   const selfId = manifest.selfPluginId || DEFAULT_SELF_PLUGIN_ID;
   const syncPluginRevisions = ctx.syncPluginRevisions !== false;
+  const syncAgentProfiles = ctx.syncAgentProfiles !== false;
   const prevEnabledById = new Map(
     (manifest.plugins?.enabled ?? []).map((p) => [p.id, p]),
   );
@@ -933,6 +1385,7 @@ export function computeLocalSnapshot(manifest, installedPlugins, ctx) {
     files[ext.repoPath] = createHash("sha256").update(canonical, "utf8").digest("hex");
   }
 
+  // Core snapshot (plugins + files) stays schema-compatible with existing v2 baselines.
   const snapshot = sortJsonDeep({
     plugins: {
       enabled: enabledIds,
@@ -942,7 +1395,33 @@ export function computeLocalSnapshot(manifest, installedPlugins, ctx) {
     files,
   });
   const hash = createHash("sha256").update(JSON.stringify(snapshot), "utf8").digest("hex");
-  return { hash, snapshot };
+
+  // Compute an independent hash for daemon.agentProfiles so upgrading or toggling
+  // syncAgentProfiles never invalidates a host's core plugins/settings baseline.
+  let agentProfilesHash = null;
+  let agentProfilesSnapshot = null;
+  const profilesSpec = resolveAgentProfilesSpec(manifest);
+  if (syncAgentProfiles && profilesSpec.enabled) {
+    const excludedLower = new Set(profilesSpec.excludeNames.map((n) => n.toLowerCase()));
+    const localProfiles = readLocalAgentProfiles(ctx.paseoHome);
+    const seenNames = new Set();
+    const normalized = [];
+    for (const raw of localProfiles) {
+      const norm = normalizeAgentProfile(raw, { includeId: false });
+      if (!norm) continue;
+      const nameLower = String(norm.name).toLowerCase();
+      if (excludedLower.has(nameLower) || seenNames.has(nameLower)) continue;
+      seenNames.add(nameLower);
+      normalized.push(norm);
+    }
+    normalized.sort((a, b) => String(a.name).toLowerCase().localeCompare(String(b.name).toLowerCase()));
+    agentProfilesSnapshot = normalized;
+    agentProfilesHash = createHash("sha256")
+      .update(JSON.stringify(agentProfilesSnapshot), "utf8")
+      .digest("hex");
+  }
+
+  return { hash, snapshot, agentProfilesHash, agentProfilesSnapshot };
 }
 
 /**
@@ -957,6 +1436,7 @@ export function readSyncState(stateDir) {
       baseline: null,
       pendingApplyCommit: null,
       pendingSelfRevision: null,
+      pendingDaemonReload: false,
       lastRunAt: null,
       lastOutcome: "idle",
       lastMessage: null,
@@ -970,6 +1450,7 @@ export function readSyncState(stateDir) {
       baseline: parsed.baseline ?? null,
       pendingApplyCommit: typeof parsed.pendingApplyCommit === "string" ? parsed.pendingApplyCommit : null,
       pendingSelfRevision: typeof parsed.pendingSelfRevision === "string" ? parsed.pendingSelfRevision : null,
+      pendingDaemonReload: Boolean(parsed.pendingDaemonReload),
       lastRunAt: typeof parsed.lastRunAt === "string" ? parsed.lastRunAt : null,
       lastOutcome: typeof parsed.lastOutcome === "string" ? parsed.lastOutcome : "idle",
       lastMessage: typeof parsed.lastMessage === "string" ? parsed.lastMessage : null,
@@ -981,6 +1462,7 @@ export function readSyncState(stateDir) {
       baseline: null,
       pendingApplyCommit: null,
       pendingSelfRevision: null,
+      pendingDaemonReload: false,
       lastRunAt: null,
       lastOutcome: "idle",
       lastMessage: null,
@@ -1065,10 +1547,12 @@ async function recordSyncBaseline(opts, paseoHome, env, manifest, installedPlugi
   const fullCommit = await getFullHeadCommit(opts.repoPath, env);
   const shortCommit = fullCommit ? fullCommit.slice(0, 7) : null;
   const syncPluginRevisions = opts.syncPluginRevisions !== false;
-  const { hash } = computeLocalSnapshot(manifest, installedPlugins, {
+  const syncAgentProfiles = opts.syncAgentProfiles !== false;
+  const { hash, agentProfilesHash } = computeLocalSnapshot(manifest, installedPlugins, {
     paseoHome,
     homeDir: opts.homeDir,
     syncPluginRevisions,
+    syncAgentProfiles,
     overrideSelfRevision: meta.overrideSelfRevision,
   });
   const prev = readSyncState(opts.stateDir);
@@ -1080,10 +1564,13 @@ async function recordSyncBaseline(opts, paseoHome, env, manifest, installedPlugi
       shortCommit,
       snapshotVersion: SNAPSHOT_SCHEMA_VERSION,
       syncPluginRevisions,
+      syncAgentProfiles,
       snapshotHash: hash,
+      ...(agentProfilesHash ? { agentProfilesHash } : {}),
       recordedAt: now,
     },
     pendingApplyCommit: null,
+    pendingDaemonReload: false,
     pendingSelfRevision:
       meta.pendingSelfRevision !== undefined ? meta.pendingSelfRevision : null,
     lastRunAt: meta.lastRunAt ?? prev.lastRunAt,
@@ -1096,30 +1583,48 @@ async function recordSyncBaseline(opts, paseoHome, env, manifest, installedPlugi
 }
 
 /**
- * Inspect whether local plugins/settings changed since the last synced baseline.
+ * Inspect whether local plugins/settings (or agentProfiles) changed since the last synced baseline.
+ * Keeps the core v2 plugins+settings baseline intact across upgrades or syncAgentProfiles toggles.
  * @param {string} stateDir
  * @param {any} manifest
  * @param {any[]} installedPlugins
- * @param {{ paseoHome: string; homeDir: string; syncPluginRevisions?: boolean }} ctx
+ * @param {{ paseoHome: string; homeDir: string; syncPluginRevisions?: boolean; syncAgentProfiles?: boolean }} ctx
  */
 export function evaluateLocalBaseline(stateDir, manifest, installedPlugins, ctx) {
   const syncPluginRevisions = ctx.syncPluginRevisions !== false;
+  const syncAgentProfiles = ctx.syncAgentProfiles !== false;
+  const profilesSpec = resolveAgentProfilesSpec(manifest);
+  const profilesActive = syncAgentProfiles && profilesSpec.enabled;
   const syncState = readSyncState(stateDir);
   const current = computeLocalSnapshot(manifest, installedPlugins, {
     ...ctx,
     syncPluginRevisions,
+    syncAgentProfiles,
   });
   const compatibleBaseline =
     Boolean(syncState.baseline?.snapshotHash) &&
     syncState.baseline?.snapshotVersion === SNAPSHOT_SCHEMA_VERSION &&
     Boolean(syncState.baseline?.syncPluginRevisions) === syncPluginRevisions;
-  const localChanged = compatibleBaseline
+  const coreChanged = compatibleBaseline
     ? current.hash !== syncState.baseline.snapshotHash
     : false;
+  const hasProfilesBaseline =
+    compatibleBaseline &&
+    profilesActive &&
+    typeof syncState.baseline?.agentProfilesHash === "string" &&
+    syncState.baseline.agentProfilesHash.length > 0;
+  const profilesChanged = hasProfilesBaseline
+    ? current.agentProfilesHash !== syncState.baseline.agentProfilesHash
+    : false;
+  const profilesBaselinePending = compatibleBaseline && profilesActive && !hasProfilesBaseline;
+  const localChanged = coreChanged || profilesChanged;
   return {
     syncState,
     current,
     hasBaseline: compatibleBaseline,
+    coreChanged,
+    profilesChanged,
+    profilesBaselinePending,
     localChanged,
   };
 }
@@ -1586,6 +2091,7 @@ export async function inspectHost(rawOpts = {}, fetchRemote = false) {
 
   let plugins = [];
   let settings = [];
+  let agentProfiles = [];
   let externalGitRepos = [];
   let extraInstalledPlugins = [];
   let blockReason = null;
@@ -1610,9 +2116,11 @@ export async function inspectHost(rawOpts = {}, fetchRemote = false) {
         paseoHome: host.paseoHome,
         homeDir: opts.homeDir,
         syncPluginRevisions: opts.syncPluginRevisions,
+        syncAgentProfiles: opts.syncAgentProfiles,
       });
       plugins = computed.pluginPlan;
       settings = computed.settingsPlan;
+      agentProfiles = computed.agentProfilesPlan;
       extraInstalledPlugins = computed.extraInstalledPlugins;
       externalGitRepos = await inspectExternalGitRepos(manifest, {
         homeDir: opts.homeDir,
@@ -1623,6 +2131,7 @@ export async function inspectHost(rawOpts = {}, fetchRemote = false) {
         paseoHome: host.paseoHome,
         homeDir: opts.homeDir,
         syncPluginRevisions: opts.syncPluginRevisions,
+        syncAgentProfiles: opts.syncAgentProfiles,
       });
       localChangesDetected = baselineEval.localChanged;
     } catch (err) {
@@ -1633,6 +2142,7 @@ export async function inspectHost(rawOpts = {}, fetchRemote = false) {
   const pendingChangesCount =
     plugins.filter((p) => p.action !== "ok").length +
     settings.filter((s) => s.action !== "ok").length +
+    agentProfiles.filter((p) => p.action !== "ok").length +
     externalGitRepos.filter((r) => r.action === "clone" || r.action === "pull").length;
 
   return {
@@ -1641,6 +2151,7 @@ export async function inspectHost(rawOpts = {}, fetchRemote = false) {
     repo,
     plugins,
     settings,
+    agentProfiles,
     externalGitRepos,
     extraInstalledPlugins,
     pendingChangesCount,
@@ -1730,8 +2241,16 @@ export async function cloneOrPullRepo(rawOpts = {}) {
  * @param {string} reason
  * @param {any[]} installedPlugins
  * @param {string[]} targetFilePaths
+ * @param {any[] | null} [agentProfilesBackup]
  */
-function createBackupSnapshot(stateDir, hostname, reason, installedPlugins, targetFilePaths) {
+function createBackupSnapshot(
+  stateDir,
+  hostname,
+  reason,
+  installedPlugins,
+  targetFilePaths,
+  agentProfilesBackup = null,
+) {
   const now = new Date();
   const stamp = now
     .toISOString()
@@ -1739,7 +2258,7 @@ function createBackupSnapshot(stateDir, hostname, reason, installedPlugins, targ
     .replace(/\.\d+Z$/, "Z");
   const backupId = `${stamp}-${Math.random().toString(36).slice(2, 6)}`;
   const backupDir = path.join(stateDir, "backups", backupId);
-  fs.mkdirSync(backupDir, { recursive: true });
+  fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
 
   const uniqueFiles = [...new Set(targetFilePaths)];
   const files = uniqueFiles.map((targetPath) => {
@@ -1769,10 +2288,15 @@ function createBackupSnapshot(stateDir, hostname, reason, installedPlugins, targ
     reason,
     files,
     plugins,
+    ...(Array.isArray(agentProfilesBackup) ? { agentProfiles: agentProfilesBackup } : {}),
   };
 
-  writeFileAtomic(path.join(backupDir, "backup.json"), JSON.stringify(payload, null, 2) + "\n");
-  logInfo(`Created backup ${backupId} (${files.length} files, ${plugins.length} plugins)`);
+  writeFileAtomic(path.join(backupDir, "backup.json"), JSON.stringify(payload, null, 2) + "\n", {
+    mode: 0o600,
+  });
+  logInfo(
+    `Created backup ${backupId} (${files.length} files, ${plugins.length} plugins${Array.isArray(agentProfilesBackup) ? `, ${agentProfilesBackup.length} profiles` : ""})`,
+  );
   return backupId;
 }
 
@@ -1905,9 +2429,23 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
 
   const pendingPlugins = initial.plugins.filter((p) => p.action !== "ok");
   const pendingSettings = initial.settings.filter((s) => s.action !== "ok");
+  const pendingAgentProfiles = (initial.agentProfiles ?? []).filter((p) => p.action !== "ok");
   const selfId = manifest.selfPluginId || DEFAULT_SELF_PLUGIN_ID;
+  const syncStateBefore = readSyncState(opts.stateDir);
 
-  if (pendingPlugins.length === 0 && pendingSettings.length === 0) {
+  if (
+    pendingPlugins.length === 0 &&
+    pendingSettings.length === 0 &&
+    pendingAgentProfiles.length === 0
+  ) {
+    if (syncStateBefore.pendingDaemonReload) {
+      await runCmd(cliPath, ["reload", "--json"], { env, timeoutMs: 30_000 });
+      steps.push({
+        step: "daemon-reload",
+        ok: true,
+        detail: "Completed pending daemon reload after earlier config update",
+      });
+    }
     const extRes = await syncExternalGitRepos(manifest, { homeDir: opts.homeDir, env });
     steps.push(...extRes.steps);
     const reloadedPlugins = [];
@@ -1920,7 +2458,7 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
     }
     await recordSyncBaseline(opts, initial.host.paseoHome, env, manifest, installedBefore);
     const refreshed = await inspectHost(rawOpts, false);
-    if (extRes.steps.length === 0) {
+    if (steps.length === 0) {
       steps.push({ step: "noop", ok: true, detail: "Host is already in sync with repository" });
     }
     return {
@@ -1943,7 +2481,13 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
   }
 
   // Gather files that may be modified or temporarily removed (during migrate-to-git).
+  // Note: daemon.agentProfiles are backed up surgically in backup.agentProfiles rather than
+  // copying the full config.json (protecting unrelated daemon fields and host settings on restore).
   const filesToBackup = pendingSettings.map((s) => s.targetPath);
+  const agentProfilesBackup =
+    pendingAgentProfiles.length > 0 && opts.syncAgentProfiles
+      ? readLocalAgentProfiles(initial.host.paseoHome, { requireExists: true })
+      : null;
   for (const p of pendingPlugins) {
     if (p.action === "migrate-to-git") {
       const dir = path.join(initial.host.paseoHome, "plugin-settings", p.id);
@@ -1959,6 +2503,7 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
     "apply-sync",
     installedBefore,
     filesToBackup,
+    agentProfilesBackup,
   );
   steps.push({ step: "backup", ok: true, detail: `Backup created: ${backupId}` });
 
@@ -2044,6 +2589,65 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
     writeFileAtomic(s.targetPath, formatted);
     touchedPlugins.add(s.pluginId);
     steps.push({ step: `setting:${s.label}`, ok: true, detail: `${s.action} ${s.targetPath}` });
+  }
+
+  // 2a. Apply selective daemon.agentProfiles merge into config.json and hot-reload daemon
+  if (pendingAgentProfiles.length > 0 && opts.syncAgentProfiles) {
+    const profilesSpec = resolveAgentProfilesSpec(manifest);
+    const repoProfiles = readRepoAgentProfiles(opts.repoPath, profilesSpec);
+    if (profilesSpec.enabled && repoProfiles !== null) {
+      const { cfgPath, cfg, agentProfiles: existingProfiles } = readPaseoConfigStrict(
+        initial.host.paseoHome,
+        { requireExists: true },
+      );
+      if (!cfg) {
+        throw new Error(`Paseo config.json not found at ${cfgPath}`);
+      }
+      if (cfg.daemon === undefined) {
+        cfg.daemon = {};
+      }
+      const { nextProfiles, changedCount } = mergeAgentProfiles(
+        existingProfiles,
+        repoProfiles,
+        profilesSpec,
+      );
+      if (changedCount > 0) {
+        cfg.daemon.agentProfiles = nextProfiles;
+        const preReloadState = readSyncState(opts.stateDir);
+        writeSyncState(opts.stateDir, {
+          ...preReloadState,
+          pendingDaemonReload: true,
+        });
+        writeFileAtomic(cfgPath, JSON.stringify(cfg, null, 2) + "\n");
+        await runCmd(cliPath, ["reload", "--json"], { env, timeoutMs: 30_000 });
+        const postReloadState = readSyncState(opts.stateDir);
+        writeSyncState(opts.stateDir, {
+          ...postReloadState,
+          pendingDaemonReload: false,
+        });
+        const summary = pendingAgentProfiles
+          .map((p) => `${p.action}:${p.name}`)
+          .join(", ");
+        logInfo(`Merged ${changedCount} agent profile(s) into ${cfgPath} and reloaded daemon`);
+        steps.push({
+          step: "agent-profiles",
+          ok: true,
+          detail: `Merged ${changedCount} profile(s) (${summary}) and reloaded daemon`,
+        });
+      }
+    }
+  } else if (syncStateBefore.pendingDaemonReload) {
+    await runCmd(cliPath, ["reload", "--json"], { env, timeoutMs: 30_000 });
+    const postReloadState = readSyncState(opts.stateDir);
+    writeSyncState(opts.stateDir, {
+      ...postReloadState,
+      pendingDaemonReload: false,
+    });
+    steps.push({
+      step: "daemon-reload",
+      ok: true,
+      detail: "Completed pending daemon reload after earlier config update",
+    });
   }
 
   // 2b. Sync declared external Git repositories (clone missing / fast-forward pull clean repos)
@@ -2320,6 +2924,20 @@ export async function exportAndPush(rawOpts = {}, exportOpts = {}) {
     .filter((id) => id && id !== selfId && !enabledIdSet.has(id))
     .sort();
 
+  const profilesSpec = resolveAgentProfilesSpec(existingManifest);
+  const nextSettings = {
+    ...(existingManifest.settings ?? {}),
+    ...(opts.syncAgentProfiles && profilesSpec.enabled
+      ? {
+          agentProfiles: {
+            repoPath: profilesSpec.repoPath,
+            mergeMode: profilesSpec.mergeMode,
+            excludeNames: profilesSpec.excludeNames,
+          },
+        }
+      : {}),
+  };
+
   const nextManifestCore = {
     schemaVersion: 1,
     updatedAt: existingManifest.updatedAt || new Date().toISOString(),
@@ -2330,7 +2948,7 @@ export async function exportAndPush(rawOpts = {}, exportOpts = {}) {
       enabled: enabledEntries,
       disabled: disabledEntries,
     },
-    settings: existingManifest.settings,
+    settings: nextSettings,
   };
 
   // Write manifest (preserve updatedAt/updatedBy first to detect real changes cleanly).
@@ -2402,6 +3020,25 @@ export async function exportAndPush(rawOpts = {}, exportOpts = {}) {
       : null;
     if (prev !== formatted) {
       writeFileAtomic(repoFile, formatted);
+    }
+  }
+
+  // Export selective daemon.agentProfiles (reusing repo IDs for matching names to avoid ID churn).
+  if (opts.syncAgentProfiles && profilesSpec.enabled) {
+    const localProfiles = readLocalAgentProfiles(initial.host.paseoHome, { requireExists: true });
+    const existingRepoProfiles = readRepoAgentProfiles(opts.repoPath, profilesSpec);
+    const payload = buildExportedAgentProfilesPayload(
+      localProfiles,
+      existingRepoProfiles,
+      profilesSpec,
+    );
+    const repoProfilesFile = resolveRepoContainedPath(opts.repoPath, profilesSpec.repoPath);
+    const formatted = canonicalizeContent(JSON.stringify(payload, null, 2) + "\n", repoProfilesFile);
+    const prev = fs.existsSync(repoProfilesFile)
+      ? canonicalizeContent(fs.readFileSync(repoProfilesFile, "utf8"), repoProfilesFile)
+      : null;
+    if (prev !== formatted) {
+      writeFileAtomic(repoProfilesFile, formatted);
     }
   }
 
@@ -2531,6 +3168,8 @@ export async function restoreBackup(backupId, rawOpts = {}) {
   const snapshot = JSON.parse(fs.readFileSync(backupFile, "utf8"));
   const restoredFiles = [];
   const touchedPlugins = new Set();
+  const hostConfigPath = path.join(host.paseoHome, "config.json");
+  let configRestored = false;
 
   for (const fileEntry of snapshot.files ?? []) {
     if (fileEntry.existed && typeof fileEntry.content === "string") {
@@ -2539,6 +3178,9 @@ export async function restoreBackup(backupId, rawOpts = {}) {
     } else if (!fileEntry.existed && fs.existsSync(fileEntry.targetPath)) {
       fs.unlinkSync(fileEntry.targetPath);
       restoredFiles.push(`removed:${fileEntry.targetPath}`);
+    }
+    if (path.resolve(fileEntry.targetPath) === path.resolve(hostConfigPath)) {
+      configRestored = true;
     }
     const relFromSettings = path.relative(
       path.join(host.paseoHome, "plugin-settings"),
@@ -2551,6 +3193,23 @@ export async function restoreBackup(backupId, rawOpts = {}) {
     if (fileEntry.targetPath.endsWith("prompt-manager.json")) {
       touchedPlugins.add("paseo-prompt-manager");
     }
+  }
+
+  if (Array.isArray(snapshot.agentProfiles)) {
+    const { cfgPath, cfg } = readPaseoConfigStrict(host.paseoHome, { requireExists: true });
+    if (cfg) {
+      if (cfg.daemon === undefined) {
+        cfg.daemon = {};
+      }
+      cfg.daemon.agentProfiles = snapshot.agentProfiles;
+      writeFileAtomic(cfgPath, JSON.stringify(cfg, null, 2) + "\n");
+      restoredFiles.push(`restored:daemon.agentProfiles (${snapshot.agentProfiles.length})`);
+      configRestored = true;
+    }
+  }
+
+  if (configRestored) {
+    await runCmd(host.cliPath, ["reload", "--json"], { env, timeoutMs: 30_000 });
   }
 
   const currentPlugins = await listInstalledPlugins(host.cliPath, env);
@@ -2645,7 +3304,9 @@ export function decideMutualSyncAction(input) {
     return { action: "seed-baseline", reason: "Initialized sync baseline (already in sync)" };
   }
 
-  if (input.remoteChanged && input.localChanged) {
+  const repoAdvanced = input.remoteChanged || !input.baselineCommitMatchesHead;
+
+  if (repoAdvanced && input.localChanged) {
     return {
       action: "conflict",
       reason:
@@ -2659,16 +3320,28 @@ export function decideMutualSyncAction(input) {
       : { action: "skip", reason: "Remote has newer commits (auto-pull disabled)" };
   }
 
-  if (!input.remoteChanged && (input.localChanged || input.localRepoAhead)) {
+  if (!input.baselineCommitMatchesHead && !input.localChanged) {
+    if (input.pendingChangesCount > 0) {
+      return input.allowPullApply
+        ? { action: "pull-apply", pullFirst: false, reason: "Repository HEAD advanced ahead of host baseline" }
+        : { action: "skip", reason: "Repository HEAD has unapplied changes (auto-pull disabled)" };
+    }
+    return { action: "seed-baseline", reason: "Repository HEAD already matches host; updated baseline" };
+  }
+
+  if (!repoAdvanced && (input.localChanged || input.localRepoAhead)) {
     return input.allowExportPush
       ? { action: "export-push", reason: "Local plugin or settings changes detected" }
       : { action: "skip", reason: "Local changes detected (auto-export disabled)" };
   }
 
-  if (!input.baselineCommitMatchesHead && input.pendingChangesCount > 0) {
-    return input.allowPullApply
-      ? { action: "pull-apply", pullFirst: false, reason: "Repository HEAD advanced ahead of host baseline" }
-      : { action: "skip", reason: "Repository HEAD has unapplied changes (auto-pull disabled)" };
+  if (input.profilesBaselinePending) {
+    if (input.pendingChangesCount > 0) {
+      return input.allowPullApply
+        ? { action: "pull-apply", pullFirst: false, reason: "Initial agentProfiles convergence from repository" }
+        : { action: "skip", reason: "Initial agentProfiles sync needed, but auto-pull is disabled" };
+    }
+    return { action: "seed-baseline", reason: "Initialized agentProfiles baseline (already in sync)" };
   }
 
   return { action: "in-sync", reason: "Already in sync" };
@@ -2768,6 +3441,7 @@ export async function runMutualSyncCycle(rawOpts = {}, cycleOpts = {}) {
       paseoHome: initial.host.paseoHome,
       homeDir: opts.homeDir,
       syncPluginRevisions: opts.syncPluginRevisions,
+      syncAgentProfiles: opts.syncAgentProfiles,
     });
 
     const selfId = manifest.selfPluginId || DEFAULT_SELF_PLUGIN_ID;
@@ -2783,6 +3457,7 @@ export async function runMutualSyncCycle(rawOpts = {}, cycleOpts = {}) {
     const decision = decideMutualSyncAction({
       hasBaseline: evalState.hasBaseline,
       localChanged: evalState.localChanged,
+      profilesBaselinePending: evalState.profilesBaselinePending,
       remoteChanged: initial.repo.behind > 0,
       localRepoAhead: initial.repo.ahead > 0,
       pendingChangesCount: initial.pendingChangesCount,
@@ -2790,6 +3465,7 @@ export async function runMutualSyncCycle(rawOpts = {}, cycleOpts = {}) {
         !fullHead || !evalState.syncState.baseline?.commit || evalState.syncState.baseline.commit === fullHead,
       resumingInterruptedApply:
         pendingSelfRetry ||
+        Boolean(evalState.syncState.pendingDaemonReload) ||
         Boolean(
           evalState.syncState.pendingApplyCommit &&
             fullHead &&

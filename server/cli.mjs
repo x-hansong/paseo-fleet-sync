@@ -57,6 +57,8 @@ function parseArgs(argv) {
       flags.includeSelf = false;
     } else if (token === "--no-revisions") {
       opts.syncPluginRevisions = false;
+    } else if (token === "--no-profiles") {
+      opts.syncAgentProfiles = false;
     } else if (token === "--message" || token === "-m") {
       flags.commitMessage = args.shift() || "";
     } else if (token === "--help" || token === "-h") {
@@ -92,6 +94,7 @@ Options:
   --cli <path>                          Explicit path to paseo CLI binary
   --paseo-home <path>                   Override PASEO_HOME
   --no-revisions                        Skip plugin revision tracking/convergence
+  --no-profiles                         Skip selective daemon.agentProfiles sync
   --json                                Print raw JSON output
 `);
 }
@@ -120,6 +123,13 @@ function printInspect(res) {
   for (const s of res.settings) {
     const tag = s.action === "ok" ? "OK" : s.action.toUpperCase();
     console.log(`  [${tag.padEnd(6)}] ${s.label} — ${s.summary}`);
+  }
+  if (Array.isArray(res.agentProfiles) && res.agentProfiles.length > 0) {
+    console.log(`\nAgent Profiles (${res.agentProfiles.length}):`);
+    for (const p of res.agentProfiles) {
+      const tag = p.action === "ok" ? "OK" : p.action.toUpperCase();
+      console.log(`  [${tag.padEnd(6)}] ${p.name} (${p.model ? `${p.provider}/${p.model}` : p.provider}) — ${p.detail}`);
+    }
   }
   if (Array.isArray(res.externalGitRepos) && res.externalGitRepos.length > 0) {
     console.log(`\nExternal Git Repos (${res.externalGitRepos.length}):`);

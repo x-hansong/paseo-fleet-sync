@@ -83,6 +83,7 @@ function FleetSyncSettingsScreenInner({
         autoPullApply: values.autoPullApply,
         autoExportPush: values.autoExportPush,
         syncPluginRevisions: values.syncPluginRevisions,
+        syncAgentProfiles: values.syncAgentProfiles,
         autoSyncIntervalMinutes: values.autoSyncIntervalMinutes,
         ...overrides,
       },
@@ -146,6 +147,15 @@ function FleetSyncSettingsScreenInner({
             disabled={state.saving}
             onValueChange={(syncPluginRevisions) => {
               void saveAll({ syncPluginRevisions });
+            }}
+          />
+          <SettingsSwitch
+            label={t("syncProfilesLabel")}
+            hint={t("syncProfilesHint")}
+            value={values.syncAgentProfiles}
+            disabled={state.saving}
+            onValueChange={(syncAgentProfiles) => {
+              void saveAll({ syncAgentProfiles });
             }}
           />
           <SettingsSelect<AutoSyncInterval>

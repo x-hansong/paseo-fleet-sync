@@ -22,6 +22,8 @@ export const fleetSyncSettingsSchema = z.object({
   autoExportPush: z.boolean().catch(true),
   /** Track and sync installed plugin revisions across hosts (upgrade once, converge everywhere). */
   syncPluginRevisions: z.boolean().catch(true),
+  /** Selectively sync daemon.agentProfiles across hosts by profile name (without syncing full config.json). */
+  syncAgentProfiles: z.boolean().catch(true),
   /** Background auto-sync check interval in minutes. */
   autoSyncIntervalMinutes: autoSyncIntervalSchema.catch("15"),
 });

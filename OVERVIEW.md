@@ -14,6 +14,8 @@ Each host stores a local 3-way sync baseline under `~/.local/state/paseo-fleet-s
 
 When plugin revision syncing is enabled (default), Fleet Sync also records the installed revision of each enabled plugin (and Fleet Sync itself) in `manifest.json`. Upgrading a plugin on any host propagates that tested revision to peer hosts without blindly pulling unreviewed upstream code in the background. Local `{{HOME}}` placeholders in external settings files are expanded per host.
 
+Fleet Sync can also selectively synchronize `daemon.agentProfiles` across hosts via `settings/agent-profiles.json` (`syncAgentProfiles`, default enabled): profiles are matched by ID or name (case-insensitive) and merged into each host's `config.json` without touching relay/provider/listen sections, preserving existing local profile IDs and host-only profiles (`merge-by-name`), followed by `paseo reload` without restarting the daemon.
+
 Fleet Sync can also keep declared external Git repositories (`settings.externalGitRepos`, such as `paseo-prompt-manager`'s `prompt-lib`) converged across hosts: cloning into missing or empty directories on new hosts and fast-forward pulling clean repositories during background sync cycles without overwriting uncommitted local changes or diverged histories.
 
 ## Setup
@@ -30,4 +32,4 @@ Fleet Sync can also keep declared external Git repositories (`settings.externalG
 - Sends configuration data only to the Git remote you configure.
 - Refuses to apply changes or update plugins when the installed `paseo` CLI version differs from the running daemon version.
 - Creates a local backup snapshot under `~/.local/state/paseo-fleet-sync/backups/` before applying changes.
-- Never syncs `config.json` as a whole, `hosts.json`, `daemon-keypair.json`, `plugin-data/`, or Fleet Sync's own host-specific settings.
+- Never syncs `config.json` as a whole (only the optional `daemon.agentProfiles` subset is merged surgically when `syncAgentProfiles` is enabled), `hosts.json`, `daemon-keypair.json`, `plugin-data/`, or Fleet Sync's own host-specific settings.

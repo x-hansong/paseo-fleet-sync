@@ -14,6 +14,7 @@ export interface RuntimeSyncOptions {
   paseoHome?: string;
   stateDir?: string;
   syncPluginRevisions?: boolean;
+  syncAgentProfiles?: boolean;
 }
 
 export function inspectExternalGitRepos(

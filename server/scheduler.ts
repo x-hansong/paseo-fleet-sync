@@ -27,6 +27,7 @@ export function toRuntimeOptions(values: FleetSyncSettings): RuntimeSyncOptions 
     repoUrl: values.repoUrl || undefined,
     cliPath: values.cliPath || undefined,
     syncPluginRevisions: values.syncPluginRevisions,
+    syncAgentProfiles: values.syncAgentProfiles,
   };
 }
 

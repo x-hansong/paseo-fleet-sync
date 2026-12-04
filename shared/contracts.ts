@@ -27,6 +27,17 @@ export const pluginPlanItemSchema = z.object({
 
 export const settingActionSchema = z.enum(["ok", "create", "update"]);
 
+export const agentProfileActionSchema = z.enum(["ok", "create", "update", "delete"]);
+
+export const agentProfilePlanItemSchema = z.object({
+  name: z.string(),
+  id: z.string().nullable(),
+  provider: z.string(),
+  model: z.string().nullable(),
+  action: agentProfileActionSchema,
+  detail: z.string(),
+});
+
 export const settingPlanItemSchema = z.object({
   kind: z.enum(["plugin-setting", "external-file"]),
   pluginId: z.string(),
@@ -119,6 +130,7 @@ export const inspectResultSchema = z.object({
   repo: repoStatusSchema,
   plugins: z.array(pluginPlanItemSchema),
   settings: z.array(settingPlanItemSchema),
+  agentProfiles: z.array(agentProfilePlanItemSchema).optional(),
   externalGitRepos: z.array(externalGitRepoPlanItemSchema).optional(),
   extraInstalledPlugins: z.array(
     z.object({
@@ -136,6 +148,7 @@ export const inspectResultSchema = z.object({
 export type InspectResult = z.output<typeof inspectResultSchema>;
 export type PluginPlanItem = z.output<typeof pluginPlanItemSchema>;
 export type SettingPlanItem = z.output<typeof settingPlanItemSchema>;
+export type AgentProfilePlanItem = z.output<typeof agentProfilePlanItemSchema>;
 export type ExternalGitRepoPlanItem = z.output<typeof externalGitRepoPlanItemSchema>;
 
 export const stepLogSchema = z.object({
