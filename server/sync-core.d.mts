@@ -1,6 +1,7 @@
 import type {
   AutoSyncOutcome,
   BackupSummary,
+  ExternalGitRepoPlanItem,
   InspectResult,
   PluginUpdateItem,
 } from "../shared/contracts";
@@ -14,6 +15,23 @@ export interface RuntimeSyncOptions {
   stateDir?: string;
   syncPluginRevisions?: boolean;
 }
+
+export function inspectExternalGitRepos(
+  manifest: unknown,
+  ctx: { homeDir: string; env: NodeJS.ProcessEnv; doFetch?: boolean },
+): Promise<ExternalGitRepoPlanItem[]>;
+
+export function syncExternalGitRepos(
+  manifest: unknown,
+  ctx: { homeDir: string; env: NodeJS.ProcessEnv },
+): Promise<{
+  steps: Array<{ step: string; ok: boolean; detail: string }>;
+  changedCount: number;
+  errorCount: number;
+  changedSummaries: string[];
+  errorSummaries: string[];
+  pluginsToReload: string[];
+}>;
 
 export function inspectHost(
   rawOpts?: RuntimeSyncOptions,

@@ -37,6 +37,24 @@ export const settingPlanItemSchema = z.object({
   summary: z.string(),
 });
 
+export const externalGitRepoActionSchema = z.enum(["ok", "clone", "pull", "skip", "error"]);
+
+export const externalGitRepoPlanItemSchema = z.object({
+  id: z.string(),
+  pluginId: z.string().nullable(),
+  repoUrl: z.string(),
+  targetPath: z.string(),
+  branch: z.string().nullable(),
+  exists: z.boolean(),
+  isGitRepo: z.boolean(),
+  headCommit: z.string().nullable(),
+  dirty: z.boolean(),
+  ahead: z.number().int(),
+  behind: z.number().int(),
+  action: externalGitRepoActionSchema,
+  detail: z.string(),
+});
+
 export const repoStatusSchema = z.object({
   repoPath: z.string(),
   repoUrl: z.string(),
@@ -101,6 +119,7 @@ export const inspectResultSchema = z.object({
   repo: repoStatusSchema,
   plugins: z.array(pluginPlanItemSchema),
   settings: z.array(settingPlanItemSchema),
+  externalGitRepos: z.array(externalGitRepoPlanItemSchema).optional(),
   extraInstalledPlugins: z.array(
     z.object({
       id: z.string(),
@@ -117,6 +136,7 @@ export const inspectResultSchema = z.object({
 export type InspectResult = z.output<typeof inspectResultSchema>;
 export type PluginPlanItem = z.output<typeof pluginPlanItemSchema>;
 export type SettingPlanItem = z.output<typeof settingPlanItemSchema>;
+export type ExternalGitRepoPlanItem = z.output<typeof externalGitRepoPlanItemSchema>;
 
 export const stepLogSchema = z.object({
   step: z.string(),

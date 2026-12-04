@@ -1,6 +1,6 @@
 {
   "name": "paseo-fleet-sync",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "Synchronize Paseo plugins and plugin settings across multiple hosts using a private Git repository.",
   "license": "MIT",

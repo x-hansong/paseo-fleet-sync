@@ -18,9 +18,10 @@ Works both as a **native Paseo plugin** (desktop / web / mobile with host picker
   - Tracks installed plugin revisions (`syncPluginRevisions`, default enabled): whenever you upgrade a plugin on any host, its tested commit/version is exported to `manifest.json` and automatically propagated to peer hosts (pinning direct Git/npm plugins to that exact revision and updating registry plugins to their reviewed registry pin). Also supports detached self-updates for `paseo-fleet-sync`.
   - Ensures every plugin in `manifest.plugins.disabled` is disabled if present (and never installs missing disabled plugins).
   - Includes a manual **Update All Plugins** action (`fleet.update-plugins` / `update-plugins`) that updates all enabled managed plugins and safely schedules detached self-updates for `paseo-fleet-sync`.
-- **Settings sync**:
+- **Settings & external Git repo sync**:
   - Syncs `$PASEO_HOME/plugin-settings/<plugin-id>/*.json` for enabled plugins with canonical JSON diffing and explicit `excludePlugins` / `excludeFiles` filters.
   - Syncs external plugin configs (such as `~/.config/paseo/prompt-manager.json`) with `{{HOME}}` templating.
+  - Syncs declared external Git repositories (`settings.externalGitRepos`, such as `~/.config/paseo/prompt-lib` for `paseo-prompt-manager`): automatically clones missing or empty directories on new hosts and fast-forward pulls clean repos on every startup/interval cycle, while safely skipping dirty working trees, non-empty non-Git directories, or diverged histories.
 - **Safety first**:
   - Blocks apply and plugin updates if `paseo --version` differs from the running daemon's `daemonVersion`.
   - Refuses to pull over a dirty working tree (`git pull --ff-only`).

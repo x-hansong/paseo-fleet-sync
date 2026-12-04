@@ -14,6 +14,8 @@ Each host stores a local 3-way sync baseline under `~/.local/state/paseo-fleet-s
 
 When plugin revision syncing is enabled (default), Fleet Sync also records the installed revision of each enabled plugin (and Fleet Sync itself) in `manifest.json`. Upgrading a plugin on any host propagates that tested revision to peer hosts without blindly pulling unreviewed upstream code in the background. Local `{{HOME}}` placeholders in external settings files are expanded per host.
 
+Fleet Sync can also keep declared external Git repositories (`settings.externalGitRepos`, such as `paseo-prompt-manager`'s `prompt-lib`) converged across hosts: cloning into missing or empty directories on new hosts and fast-forward pulling clean repositories during background sync cycles without overwriting uncommitted local changes or diverged histories.
+
 ## Setup
 
 1. Create a private Git repository containing `manifest.json` and your settings files, and ensure each participating host has Git read/write access to it.

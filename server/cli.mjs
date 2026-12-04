@@ -121,6 +121,13 @@ function printInspect(res) {
     const tag = s.action === "ok" ? "OK" : s.action.toUpperCase();
     console.log(`  [${tag.padEnd(6)}] ${s.label} — ${s.summary}`);
   }
+  if (Array.isArray(res.externalGitRepos) && res.externalGitRepos.length > 0) {
+    console.log(`\nExternal Git Repos (${res.externalGitRepos.length}):`);
+    for (const r of res.externalGitRepos) {
+      const tag = r.action === "ok" ? "OK" : r.action.toUpperCase();
+      console.log(`  [${tag.padEnd(6)}] ${r.id} (${r.targetPath}) — ${r.detail}`);
+    }
+  }
   console.log(`\nPending changes: ${res.pendingChangesCount}`);
 }
 

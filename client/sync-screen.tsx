@@ -5,6 +5,7 @@ import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   type AutoSyncOutcome,
+  type ExternalGitRepoPlanItem,
   type InspectResult,
   type PluginPlanItem,
   type SettingPlanItem,
@@ -115,6 +116,13 @@ function pluginTone(item: PluginPlanItem): "ok" | "warn" | "accent" {
 
 function settingTone(item: SettingPlanItem): "ok" | "accent" {
   return item.action === "ok" ? "ok" : "accent";
+}
+
+function externalRepoTone(item: ExternalGitRepoPlanItem): "ok" | "warn" | "danger" | "accent" {
+  if (item.action === "error") return "danger";
+  if (item.action === "skip") return "warn";
+  if (item.action === "clone" || item.action === "pull") return "accent";
+  return "ok";
 }
 
 function outcomeTone(outcome: AutoSyncOutcome): "ok" | "warn" | "danger" | "accent" {
@@ -732,6 +740,46 @@ export function createFleetSyncScreen(openSettings: () => void) {
             </View>
           ))}
         </View>
+
+        {/* External Git Repos */}
+        {data.externalGitRepos && data.externalGitRepos.length > 0 && (
+          <View style={cardStyle}>
+            <Text style={{ color: colors.foreground, fontSize: 15, fontWeight: "700" }}>
+              {t("externalReposSection")} ({data.externalGitRepos.length})
+            </Text>
+            {data.externalGitRepos.map((item) => (
+              <View
+                key={item.id}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  paddingVertical: 6,
+                  borderTopWidth: 1,
+                  borderTopColor: colors.border,
+                  gap: 10,
+                }}
+              >
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                    {item.id}
+                  </Text>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                    {item.targetPath}
+                  </Text>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                    {item.detail}
+                  </Text>
+                </View>
+                <StatusBadge
+                  text={item.action.toUpperCase()}
+                  tone={externalRepoTone(item)}
+                  colors={colors}
+                />
+              </View>
+            ))}
+          </View>
+        )}
 
         {/* Extra Unmanaged Plugins */}
         {data.extraInstalledPlugins.length > 0 && (

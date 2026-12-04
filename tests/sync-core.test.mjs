@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +11,8 @@ import {
   decideMutualSyncAction,
   expandHome,
   hasPluginUpdateAvailable,
+  inspectExternalGitRepos,
+  syncExternalGitRepos,
 } from "../server/sync-core.mjs";
 
 test("expandHome expands {{HOME}} and leading tilde", () => {
@@ -509,4 +512,168 @@ test("computeDiffPlans and computeLocalSnapshot track plugin revisions when sync
   assert.equal(snapOldOff.hash, snapNewOff.hash);
 
   fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+function runGit(args, cwd) {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    },
+  }).trim();
+}
+
+test("externalGitRepos clones missing/empty dirs, fast-forward pulls updates, and safely skips dirty/non-empty/diverged", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-fleet-sync-extrepo-"));
+  const bareRemote = path.join(tmp, "prompts-remote.git");
+  const writerDir = path.join(tmp, "writer");
+  const homeMissing = path.join(tmp, "home-missing");
+  const homeEmpty = path.join(tmp, "home-empty");
+  const homeNonEmpty = path.join(tmp, "home-non-empty");
+
+  try {
+    // 1. Set up a bare remote with one initial commit on main.
+    runGit(["init", "--bare", "--initial-branch=main", bareRemote], tmp);
+    runGit(["clone", bareRemote, writerDir], tmp);
+    runGit(["checkout", "-B", "main"], writerDir);
+    fs.writeFileSync(path.join(writerDir, "a.md"), "# Prompt A\n");
+    runGit(["add", "a.md"], writerDir);
+    runGit(["commit", "-m", "init prompt a"], writerDir);
+    runGit(["push", "-u", "origin", "main"], writerDir);
+
+    const makeManifest = (reloadPlugin = false) => ({
+      schemaVersion: 1,
+      selfPluginId: "paseo-fleet-sync",
+      plugins: { enabled: [], disabled: [] },
+      settings: {
+        externalGitRepos: [
+          {
+            id: "prompt-lib",
+            pluginId: "paseo-prompt-manager",
+            repoUrl: bareRemote,
+            targetPath: "{{HOME}}/.config/paseo/prompt-lib",
+            branch: "main",
+            reloadPlugin,
+          },
+        ],
+      },
+    });
+
+    // 2. Missing target directory -> inspect shows "clone", sync clones it.
+    fs.mkdirSync(homeMissing, { recursive: true });
+    const missingPlan = await inspectExternalGitRepos(makeManifest(false), {
+      homeDir: homeMissing,
+      env: process.env,
+      doFetch: true,
+    });
+    assert.equal(missingPlan.length, 1);
+    assert.equal(missingPlan[0].action, "clone");
+
+    const cloneRes = await syncExternalGitRepos(makeManifest(false), {
+      homeDir: homeMissing,
+      env: process.env,
+    });
+    assert.equal(cloneRes.changedCount, 1);
+    assert.equal(cloneRes.errorCount, 0);
+    assert.deepEqual(cloneRes.pluginsToReload, []);
+    assert.equal(
+      fs.readFileSync(path.join(homeMissing, ".config", "paseo", "prompt-lib", "a.md"), "utf8"),
+      "# Prompt A\n",
+    );
+
+    // 3. Existing empty directory -> inspect shows "clone", sync clones into it.
+    const emptyTarget = path.join(homeEmpty, ".config", "paseo", "prompt-lib");
+    fs.mkdirSync(emptyTarget, { recursive: true });
+    const emptyPlan = await inspectExternalGitRepos(makeManifest(true), {
+      homeDir: homeEmpty,
+      env: process.env,
+      doFetch: true,
+    });
+    assert.equal(emptyPlan[0].action, "clone");
+    const emptyCloneRes = await syncExternalGitRepos(makeManifest(true), {
+      homeDir: homeEmpty,
+      env: process.env,
+    });
+    assert.equal(emptyCloneRes.changedCount, 1);
+    assert.deepEqual(emptyCloneRes.pluginsToReload, ["paseo-prompt-manager"]);
+    assert.equal(fs.existsSync(path.join(emptyTarget, "a.md")), true);
+
+    // 4. Push a second commit from writer -> clean host pulls fast-forward.
+    fs.writeFileSync(path.join(writerDir, "b.md"), "# Prompt B\n");
+    runGit(["add", "b.md"], writerDir);
+    runGit(["commit", "-m", "add prompt b"], writerDir);
+    runGit(["push", "origin", "main"], writerDir);
+
+    const behindPlan = await inspectExternalGitRepos(makeManifest(false), {
+      homeDir: homeMissing,
+      env: process.env,
+      doFetch: true,
+    });
+    assert.equal(behindPlan[0].action, "pull");
+    assert.equal(behindPlan[0].behind, 1);
+
+    const pullRes = await syncExternalGitRepos(makeManifest(false), {
+      homeDir: homeMissing,
+      env: process.env,
+    });
+    assert.equal(pullRes.changedCount, 1);
+    assert.equal(
+      fs.readFileSync(path.join(homeMissing, ".config", "paseo", "prompt-lib", "b.md"), "utf8"),
+      "# Prompt B\n",
+    );
+
+    // After pull, inspecting again reports "ok".
+    const okPlan = await inspectExternalGitRepos(makeManifest(false), {
+      homeDir: homeMissing,
+      env: process.env,
+      doFetch: true,
+    });
+    assert.equal(okPlan[0].action, "ok");
+
+    // 5. Dirty working tree -> safely skipped without losing local edits.
+    const dirtyTarget = path.join(homeEmpty, ".config", "paseo", "prompt-lib");
+    fs.writeFileSync(path.join(dirtyTarget, "draft.md"), "# Unsaved draft\n");
+    const dirtyRes = await syncExternalGitRepos(makeManifest(false), {
+      homeDir: homeEmpty,
+      env: process.env,
+    });
+    assert.equal(dirtyRes.changedCount, 0);
+    assert.equal(dirtyRes.errorCount, 0);
+    assert.match(dirtyRes.steps[0].detail, /uncommitted changes/);
+    assert.equal(fs.existsSync(path.join(dirtyTarget, "draft.md")), true);
+    assert.equal(fs.existsSync(path.join(dirtyTarget, "b.md")), false);
+
+    // 6. Diverged local commit -> safely skipped.
+    fs.unlinkSync(path.join(dirtyTarget, "draft.md"));
+    fs.writeFileSync(path.join(dirtyTarget, "local-only.md"), "# Local\n");
+    runGit(["add", "local-only.md"], dirtyTarget);
+    runGit(["commit", "-m", "local commit"], dirtyTarget);
+    const divergedPlan = await inspectExternalGitRepos(makeManifest(false), {
+      homeDir: homeEmpty,
+      env: process.env,
+      doFetch: true,
+    });
+    assert.equal(divergedPlan[0].action, "skip");
+    assert.equal(divergedPlan[0].ahead, 1);
+    assert.equal(divergedPlan[0].behind, 1);
+
+    // 7. Non-empty non-git directory -> safely skipped.
+    const nonEmptyTarget = path.join(homeNonEmpty, ".config", "paseo", "prompt-lib");
+    fs.mkdirSync(nonEmptyTarget, { recursive: true });
+    fs.writeFileSync(path.join(nonEmptyTarget, "manual.md"), "# Manual\n");
+    const nonEmptyPlan = await inspectExternalGitRepos(makeManifest(false), {
+      homeDir: homeNonEmpty,
+      env: process.env,
+      doFetch: true,
+    });
+    assert.equal(nonEmptyPlan[0].action, "skip");
+    assert.equal(fs.readFileSync(path.join(nonEmptyTarget, "manual.md"), "utf8"), "# Manual\n");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

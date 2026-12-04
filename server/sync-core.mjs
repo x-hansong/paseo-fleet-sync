@@ -1077,6 +1077,453 @@ export function evaluateLocalBaseline(stateDir, manifest, installedPlugins, ctx)
 }
 
 /**
+ * Build a git-safe env that never blocks on interactive SSH or terminal prompts.
+ * @param {NodeJS.ProcessEnv} env
+ */
+function buildNonInteractiveGitEnv(env) {
+  return {
+    ...env,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_SSH_COMMAND: env.GIT_SSH_COMMAND || "ssh -o BatchMode=yes",
+  };
+}
+
+/**
+ * Inspect declared external Git repositories (e.g. prompt-lib) without mutating them.
+ * Never throws on individual repo network failures so one unreachable external repo
+ * cannot break main Fleet Sync inspection.
+ * @param {any} manifest
+ * @param {{ homeDir: string; env: NodeJS.ProcessEnv; doFetch?: boolean }} ctx
+ */
+export async function inspectExternalGitRepos(manifest, ctx) {
+  const specs = Array.isArray(manifest?.settings?.externalGitRepos)
+    ? manifest.settings.externalGitRepos
+    : [];
+  const gitEnv = buildNonInteractiveGitEnv(ctx.env);
+  const results = [];
+
+  for (const spec of specs) {
+    if (!spec?.id || !spec?.repoUrl || !spec?.targetPath) continue;
+    const id = String(spec.id);
+    const pluginId = typeof spec.pluginId === "string" && spec.pluginId.trim() ? spec.pluginId.trim() : null;
+    const repoUrl = String(spec.repoUrl).trim();
+    const desiredBranch =
+      typeof spec.branch === "string" && spec.branch.trim() ? spec.branch.trim() : "main";
+    const targetPath = expandHome(String(spec.targetPath), ctx.homeDir);
+
+    const item = {
+      id,
+      pluginId,
+      repoUrl,
+      targetPath,
+      branch: desiredBranch,
+      exists: fs.existsSync(targetPath),
+      isGitRepo: false,
+      headCommit: null,
+      dirty: false,
+      ahead: 0,
+      behind: 0,
+      action: "ok",
+      detail: "",
+    };
+
+    if (!item.exists) {
+      item.action = "clone";
+      item.detail = `Clone ${repoUrl} (${desiredBranch})`;
+      results.push(item);
+      continue;
+    }
+
+    let isDir = false;
+    try {
+      isDir = fs.lstatSync(targetPath).isDirectory();
+    } catch {
+      isDir = false;
+    }
+    if (!isDir) {
+      item.action = "skip";
+      item.detail = `Skipped: target path exists and is not a directory (${targetPath})`;
+      results.push(item);
+      continue;
+    }
+
+    const gitDir = path.join(targetPath, ".git");
+    if (!fs.existsSync(gitDir)) {
+      let entries = [];
+      try {
+        entries = fs.readdirSync(targetPath);
+      } catch {
+        entries = ["?"];
+      }
+      if (entries.length === 0) {
+        item.action = "clone";
+        item.detail = `Clone ${repoUrl} into empty directory (${desiredBranch})`;
+      } else {
+        item.action = "skip";
+        item.detail = `Skipped: directory is not empty and not a Git repo (${entries.length} item(s))`;
+      }
+      results.push(item);
+      continue;
+    }
+
+    item.isGitRepo = true;
+
+    if (ctx.doFetch) {
+      try {
+        await runCmd("git", ["-C", targetPath, "fetch", "--prune", "origin"], {
+          env: gitEnv,
+          timeoutMs: 30_000,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        item.action = "error";
+        item.detail = `Fetch failed: ${msg.split(/\r?\n/)[0]}`;
+        results.push(item);
+        continue;
+      }
+    }
+
+    try {
+      const branchRes = await runCmd("git", ["-C", targetPath, "rev-parse", "--abbrev-ref", "HEAD"], {
+        env: gitEnv,
+        timeoutMs: 10_000,
+      });
+      item.branch = branchRes.stdout.trim() || desiredBranch;
+    } catch {
+      item.branch = desiredBranch;
+    }
+
+    try {
+      const headRes = await runCmd("git", ["-C", targetPath, "rev-parse", "--short", "HEAD"], {
+        env: gitEnv,
+        timeoutMs: 10_000,
+      });
+      item.headCommit = headRes.stdout.trim() || null;
+    } catch {
+      item.headCommit = null;
+    }
+
+    let dirtyFiles = [];
+    try {
+      const porcelainRes = await runCmd("git", ["-C", targetPath, "status", "--porcelain"], {
+        env: gitEnv,
+        timeoutMs: 10_000,
+      });
+      dirtyFiles = porcelainRes.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trimEnd())
+        .filter(Boolean);
+      item.dirty = dirtyFiles.length > 0;
+    } catch {
+      item.dirty = false;
+    }
+
+    if (item.branch === "HEAD") {
+      item.action = "skip";
+      item.detail = `Skipped: detached HEAD${item.headCommit ? ` (${item.headCommit})` : ""}`;
+      results.push(item);
+      continue;
+    }
+
+    if (item.dirty) {
+      item.action = "skip";
+      item.detail = `Skipped: working tree has uncommitted changes (${dirtyFiles.length} file(s))`;
+      results.push(item);
+      continue;
+    }
+
+    // Handle unborn HEAD (empty `git init` with remote commits available).
+    if (!item.headCommit) {
+      let hasRemoteRef = false;
+      try {
+        await runCmd("git", ["-C", targetPath, "rev-parse", "--verify", "--quiet", `origin/${desiredBranch}`], {
+          env: gitEnv,
+          timeoutMs: 10_000,
+        });
+        hasRemoteRef = true;
+      } catch {
+        hasRemoteRef = false;
+      }
+      if (hasRemoteRef) {
+        item.behind = 1;
+        item.action = "pull";
+        item.detail = `Pull initial branch origin/${desiredBranch}`;
+      } else {
+        item.action = "ok";
+        item.detail = "Initialized empty repository (no remote commits yet)";
+      }
+      results.push(item);
+      continue;
+    }
+
+    const remoteCompareRef = await resolveExternalRepoUpstreamRef(
+      targetPath,
+      desiredBranch,
+      gitEnv,
+    );
+    if (remoteCompareRef) {
+      try {
+        const abRes = await runCmd(
+          "git",
+          ["-C", targetPath, "rev-list", "--left-right", "--count", `HEAD...${remoteCompareRef}`],
+          { env: gitEnv, timeoutMs: 10_000 },
+        );
+        const [aheadStr, behindStr] = abRes.stdout.trim().split(/\s+/);
+        item.ahead = Number.parseInt(aheadStr || "0", 10) || 0;
+        item.behind = Number.parseInt(behindStr || "0", 10) || 0;
+      } catch {
+        // Keep 0/0 if comparison ref cannot be resolved.
+      }
+    }
+
+    if (item.ahead > 0 && item.behind > 0) {
+      item.action = "skip";
+      item.detail = `Skipped: diverged from origin (ahead ${item.ahead}, behind ${item.behind})`;
+    } else if (item.behind > 0) {
+      item.action = "pull";
+      item.detail = `Behind origin by ${item.behind} commit(s) (${item.branch} @ ${item.headCommit})`;
+    } else if (item.ahead > 0) {
+      item.action = "ok";
+      item.detail = `Ahead of origin by ${item.ahead} commit(s) (${item.branch} @ ${item.headCommit})`;
+    } else {
+      item.action = "ok";
+      item.detail = `Up to date (${item.branch} @ ${item.headCommit})`;
+    }
+    results.push(item);
+  }
+
+  return results;
+}
+
+/**
+ * Resolve `@{upstream}` if configured, else `origin/<desiredBranch>` if present.
+ * @param {string} targetPath
+ * @param {string} desiredBranch
+ * @param {NodeJS.ProcessEnv} gitEnv
+ */
+async function resolveExternalRepoUpstreamRef(targetPath, desiredBranch, gitEnv) {
+  try {
+    const up = await runCmd(
+      "git",
+      ["-C", targetPath, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+      { env: gitEnv, timeoutMs: 10_000 },
+    );
+    const ref = up.stdout.trim();
+    if (ref) return ref;
+  } catch {
+    // No upstream configured yet; fall back to origin/<desiredBranch>.
+  }
+  try {
+    await runCmd(
+      "git",
+      ["-C", targetPath, "rev-parse", "--verify", "--quiet", `origin/${desiredBranch}`],
+      { env: gitEnv, timeoutMs: 10_000 },
+    );
+    return `origin/${desiredBranch}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Safely converge declared external Git repositories:
+ * - Clone when missing or target directory is empty.
+ * - Fetch and fast-forward pull when working tree is clean and behind origin.
+ * - Never overwrite dirty working trees, non-empty non-git directories, or diverged histories.
+ * @param {any} manifest
+ * @param {{ homeDir: string; env: NodeJS.ProcessEnv }} ctx
+ */
+export async function syncExternalGitRepos(manifest, ctx) {
+  const specs = Array.isArray(manifest?.settings?.externalGitRepos)
+    ? manifest.settings.externalGitRepos
+    : [];
+  if (specs.length === 0) {
+    return {
+      steps: [],
+      changedCount: 0,
+      errorCount: 0,
+      changedSummaries: [],
+      errorSummaries: [],
+      pluginsToReload: [],
+    };
+  }
+
+  const gitEnv = buildNonInteractiveGitEnv(ctx.env);
+  const specById = new Map(specs.filter((s) => s?.id).map((s) => [String(s.id), s]));
+  const inspected = await inspectExternalGitRepos(manifest, {
+    homeDir: ctx.homeDir,
+    env: gitEnv,
+    doFetch: true,
+  });
+
+  const steps = [];
+  const changedSummaries = [];
+  const errorSummaries = [];
+  const pluginsToReload = new Set();
+  let changedCount = 0;
+  let errorCount = 0;
+
+  for (const item of inspected) {
+    const spec = specById.get(item.id);
+    const desiredBranch =
+      typeof spec?.branch === "string" && spec.branch.trim() ? spec.branch.trim() : "main";
+
+    if (item.action === "ok") {
+      continue;
+    }
+
+    if (item.action === "skip") {
+      steps.push({ step: `external-repo:${item.id}`, ok: true, detail: item.detail });
+      continue;
+    }
+
+    if (item.action === "error") {
+      errorCount += 1;
+      errorSummaries.push(`${item.id}: ${item.detail}`);
+      steps.push({ step: `external-repo:${item.id}`, ok: false, detail: item.detail });
+      continue;
+    }
+
+    if (item.action === "clone") {
+      try {
+        fs.mkdirSync(path.dirname(item.targetPath), { recursive: true });
+        logInfo(`Cloning external repo ${item.id} (${item.repoUrl}) -> ${item.targetPath}`);
+        const cloneArgs = ["clone", "--branch", desiredBranch, item.repoUrl, item.targetPath];
+        try {
+          await runCmd("git", cloneArgs, { env: gitEnv, timeoutMs: 60_000 });
+        } catch {
+          // Fall back to default branch if desiredBranch is not yet on origin (e.g. empty remote).
+          await runCmd("git", ["clone", item.repoUrl, item.targetPath], {
+            env: gitEnv,
+            timeoutMs: 60_000,
+          });
+        }
+        let after = "";
+        try {
+          after = (
+            await runCmd("git", ["-C", item.targetPath, "rev-parse", "--short", "HEAD"], {
+              env: gitEnv,
+              timeoutMs: 10_000,
+            })
+          ).stdout.trim();
+        } catch {
+          after = "empty";
+        }
+        const detail = `Cloned ${item.repoUrl} (${after})`;
+        changedCount += 1;
+        changedSummaries.push(`${item.id} (cloned ${after})`);
+        steps.push({ step: `external-repo:${item.id}`, ok: true, detail });
+        if (spec?.reloadPlugin && item.pluginId) {
+          pluginsToReload.add(item.pluginId);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        errorCount += 1;
+        errorSummaries.push(`${item.id}: clone failed`);
+        steps.push({ step: `external-repo:${item.id}`, ok: false, detail: `Clone failed: ${msg}` });
+      }
+      continue;
+    }
+
+    if (item.action === "pull") {
+      try {
+        // Re-check cleanliness immediately before mutating to avoid racing with the owning plugin.
+        const porcelainRes = await runCmd("git", ["-C", item.targetPath, "status", "--porcelain"], {
+          env: gitEnv,
+          timeoutMs: 10_000,
+        });
+        if (porcelainRes.stdout.trim()) {
+          steps.push({
+            step: `external-repo:${item.id}`,
+            ok: true,
+            detail: "Skipped: working tree became dirty before pull",
+          });
+          continue;
+        }
+
+        const before = item.headCommit || "unborn";
+        logInfo(`Fast-forward pulling external repo ${item.id} in ${item.targetPath}`);
+
+        if (!item.headCommit) {
+          await runCmd(
+            "git",
+            ["-C", item.targetPath, "checkout", "-B", desiredBranch, "--track", `origin/${desiredBranch}`],
+            { env: gitEnv, timeoutMs: 30_000 },
+          );
+        } else {
+          let hasTrackedUpstream = false;
+          try {
+            await runCmd(
+              "git",
+              ["-C", item.targetPath, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+              { env: gitEnv, timeoutMs: 10_000 },
+            );
+            hasTrackedUpstream = true;
+          } catch {
+            hasTrackedUpstream = false;
+          }
+
+          if (hasTrackedUpstream) {
+            await runCmd("git", ["-C", item.targetPath, "merge", "--ff-only", "@{upstream}"], {
+              env: gitEnv,
+              timeoutMs: 30_000,
+            });
+          } else {
+            await runCmd(
+              "git",
+              ["-C", item.targetPath, "merge", "--ff-only", `origin/${desiredBranch}`],
+              { env: gitEnv, timeoutMs: 30_000 },
+            );
+            if (item.branch === desiredBranch) {
+              try {
+                await runCmd(
+                  "git",
+                  ["-C", item.targetPath, "branch", `--set-upstream-to=origin/${desiredBranch}`, desiredBranch],
+                  { env: gitEnv, timeoutMs: 10_000 },
+                );
+              } catch {
+                // Best-effort upstream tracking setup.
+              }
+            }
+          }
+        }
+
+        const after = (
+          await runCmd("git", ["-C", item.targetPath, "rev-parse", "--short", "HEAD"], {
+            env: gitEnv,
+            timeoutMs: 10_000,
+          })
+        ).stdout.trim();
+
+        if (after && after !== before) {
+          const detail = `Pulled ${before} -> ${after}`;
+          changedCount += 1;
+          changedSummaries.push(`${item.id} (${before} -> ${after})`);
+          steps.push({ step: `external-repo:${item.id}`, ok: true, detail });
+          if (spec?.reloadPlugin && item.pluginId) {
+            pluginsToReload.add(item.pluginId);
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        errorCount += 1;
+        errorSummaries.push(`${item.id}: pull failed`);
+        steps.push({ step: `external-repo:${item.id}`, ok: false, detail: `Pull failed: ${msg}` });
+      }
+    }
+  }
+
+  return {
+    steps,
+    changedCount,
+    errorCount,
+    changedSummaries,
+    errorSummaries,
+    pluginsToReload: [...pluginsToReload],
+  };
+}
+
+/**
  * Inspect current host, config repo, and pending sync diff.
  * @param {object} [rawOpts]
  * @param {boolean} [fetchRemote]
@@ -1091,6 +1538,7 @@ export async function inspectHost(rawOpts = {}, fetchRemote = false) {
 
   let plugins = [];
   let settings = [];
+  let externalGitRepos = [];
   let extraInstalledPlugins = [];
   let blockReason = null;
   let localChangesDetected = false;
@@ -1118,6 +1566,11 @@ export async function inspectHost(rawOpts = {}, fetchRemote = false) {
       plugins = computed.pluginPlan;
       settings = computed.settingsPlan;
       extraInstalledPlugins = computed.extraInstalledPlugins;
+      externalGitRepos = await inspectExternalGitRepos(manifest, {
+        homeDir: opts.homeDir,
+        env,
+        doFetch: fetchRemote,
+      });
       const baselineEval = evaluateLocalBaseline(opts.stateDir, manifest, installed, {
         paseoHome: host.paseoHome,
         homeDir: opts.homeDir,
@@ -1131,7 +1584,8 @@ export async function inspectHost(rawOpts = {}, fetchRemote = false) {
 
   const pendingChangesCount =
     plugins.filter((p) => p.action !== "ok").length +
-    settings.filter((s) => s.action !== "ok").length;
+    settings.filter((s) => s.action !== "ok").length +
+    externalGitRepos.filter((r) => r.action === "clone" || r.action === "pull").length;
 
   return {
     checkedAt: new Date().toISOString(),
@@ -1139,6 +1593,7 @@ export async function inspectHost(rawOpts = {}, fetchRemote = false) {
     repo,
     plugins,
     settings,
+    externalGitRepos,
     extraInstalledPlugins,
     pendingChangesCount,
     canApply: blockReason === null,
@@ -1402,16 +1857,29 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
 
   const pendingPlugins = initial.plugins.filter((p) => p.action !== "ok");
   const pendingSettings = initial.settings.filter((s) => s.action !== "ok");
+  const selfId = manifest.selfPluginId || DEFAULT_SELF_PLUGIN_ID;
 
   if (pendingPlugins.length === 0 && pendingSettings.length === 0) {
+    const extRes = await syncExternalGitRepos(manifest, { homeDir: opts.homeDir, env });
+    steps.push(...extRes.steps);
+    const reloadedPlugins = [];
+    for (const pluginId of [...extRes.pluginsToReload].sort()) {
+      if (pluginId === selfId) continue;
+      logInfo(`Reloading plugin ${pluginId} after external repo sync`);
+      await runCmd(cliPath, ["plugin", "reload", pluginId], { env, timeoutMs: 60_000 });
+      reloadedPlugins.push(pluginId);
+      steps.push({ step: `reload:${pluginId}`, ok: true, detail: "Reloaded after external repo update" });
+    }
     await recordSyncBaseline(opts, initial.host.paseoHome, env, manifest, installedBefore);
     const refreshed = await inspectHost(rawOpts, false);
-    steps.push({ step: "noop", ok: true, detail: "Host is already in sync with repository" });
+    if (extRes.steps.length === 0) {
+      steps.push({ step: "noop", ok: true, detail: "Host is already in sync with repository" });
+    }
     return {
       ok: true,
       backupId: null,
       steps,
-      reloadedPlugins: [],
+      reloadedPlugins,
       inspect: refreshed,
     };
   }
@@ -1447,7 +1915,6 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
   steps.push({ step: "backup", ok: true, detail: `Backup created: ${backupId}` });
 
   const touchedPlugins = new Set();
-  const selfId = manifest.selfPluginId || DEFAULT_SELF_PLUGIN_ID;
   const installedById = new Map(installedBefore.map((p) => [p.id, p]));
   let pendingSelfUpdateItem = null;
 
@@ -1529,6 +1996,13 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
     writeFileAtomic(s.targetPath, formatted);
     touchedPlugins.add(s.pluginId);
     steps.push({ step: `setting:${s.label}`, ok: true, detail: `${s.action} ${s.targetPath}` });
+  }
+
+  // 2b. Sync declared external Git repositories (clone missing / fast-forward pull clean repos)
+  const extRes = await syncExternalGitRepos(manifest, { homeDir: opts.homeDir, env });
+  steps.push(...extRes.steps);
+  for (const pluginId of extRes.pluginsToReload) {
+    touchedPlugins.add(pluginId);
   }
 
   // 3. Reload plugins whose settings changed
@@ -2264,17 +2738,32 @@ export async function runMutualSyncCycle(rawOpts = {}, cycleOpts = {}) {
     });
 
     if (decision.action === "seed-baseline") {
+      let extRes = null;
+      if (allowPullApply) {
+        extRes = await syncExternalGitRepos(manifest, { homeDir: opts.homeDir, env });
+        steps.push(...extRes.steps);
+        for (const pluginId of extRes.pluginsToReload) {
+          if (pluginId === selfId) continue;
+          await runCmd(initial.host.cliPath, ["plugin", "reload", pluginId], { env, timeoutMs: 60_000 });
+          steps.push({ step: `reload:${pluginId}`, ok: true, detail: "Reloaded after external repo update" });
+        }
+      }
+      const outcome = extRes && extRes.changedCount > 0 ? "pulled-and-applied" : "in-sync";
+      const msg =
+        extRes && extRes.changedCount > 0
+          ? `${decision.reason}; synced external repos: ${extRes.changedSummaries.join(", ")}`
+          : decision.reason;
       await recordSyncBaseline(opts, initial.host.paseoHome, env, manifest, installed, {
         lastRunAt: new Date().toISOString(),
-        lastOutcome: "in-sync",
-        lastMessage: decision.reason,
+        lastOutcome: outcome,
+        lastMessage: msg,
       });
       steps.push({ step: "baseline", ok: true, detail: decision.reason });
       const refreshed = await inspectHost(rawOpts, false);
       return {
         ok: true,
-        outcome: "in-sync",
-        message: decision.reason,
+        outcome,
+        message: msg,
         commit: refreshed.repo.headCommit,
         steps,
         inspect: refreshed,
@@ -2282,16 +2771,33 @@ export async function runMutualSyncCycle(rawOpts = {}, cycleOpts = {}) {
     }
 
     if (decision.action === "in-sync") {
+      let extRes = null;
+      if (allowPullApply) {
+        extRes = await syncExternalGitRepos(manifest, { homeDir: opts.homeDir, env });
+        steps.push(...extRes.steps);
+        for (const pluginId of extRes.pluginsToReload) {
+          if (pluginId === selfId) continue;
+          await runCmd(initial.host.cliPath, ["plugin", "reload", pluginId], { env, timeoutMs: 60_000 });
+          steps.push({ step: `reload:${pluginId}`, ok: true, detail: "Reloaded after external repo update" });
+        }
+      }
+      const outcome = extRes && extRes.changedCount > 0 ? "pulled-and-applied" : "in-sync";
+      let msg = decision.reason;
+      if (extRes && extRes.changedCount > 0) {
+        msg = `Synced external repos: ${extRes.changedSummaries.join(", ")}`;
+      } else if (extRes && extRes.errorCount > 0) {
+        msg = `${decision.reason} (external repo warning: ${extRes.errorSummaries.join("; ")})`;
+      }
       recordAutoSyncOutcome(opts.stateDir, {
-        outcome: "in-sync",
-        message: decision.reason,
+        outcome,
+        message: msg,
         commit: initial.repo.headCommit,
       });
       const refreshed = await inspectHost(rawOpts, false);
       return {
         ok: true,
-        outcome: "in-sync",
-        message: decision.reason,
+        outcome,
+        message: msg,
         commit: refreshed.repo.headCommit,
         steps,
         inspect: refreshed,
@@ -2367,17 +2873,36 @@ export async function runMutualSyncCycle(rawOpts = {}, cycleOpts = {}) {
         rollbackOnPushFailure: true,
       });
       steps.push({ step: "export-push", ok: true, detail: exportRes.message });
-      const outcome = exportRes.committed || exportRes.pushed ? "exported-and-pushed" : "in-sync";
+      let extRes = null;
+      if (allowPullApply) {
+        extRes = await syncExternalGitRepos(manifest, { homeDir: opts.homeDir, env });
+        steps.push(...extRes.steps);
+        for (const pluginId of extRes.pluginsToReload) {
+          if (pluginId === selfId) continue;
+          await runCmd(initial.host.cliPath, ["plugin", "reload", pluginId], { env, timeoutMs: 60_000 });
+          steps.push({ step: `reload:${pluginId}`, ok: true, detail: "Reloaded after external repo update" });
+        }
+      }
+      const outcome =
+        exportRes.committed || exportRes.pushed
+          ? "exported-and-pushed"
+          : extRes && extRes.changedCount > 0
+            ? "pulled-and-applied"
+            : "in-sync";
+      const msg =
+        extRes && extRes.changedCount > 0
+          ? `${exportRes.message} · Synced external repos: ${extRes.changedSummaries.join(", ")}`
+          : exportRes.message;
       recordAutoSyncOutcome(opts.stateDir, {
         outcome,
-        message: exportRes.message,
+        message: msg,
         commit: exportRes.commitHash,
       });
       const refreshed = await inspectHost(rawOpts, false);
       return {
         ok: true,
         outcome,
-        message: exportRes.message,
+        message: msg,
         commit: refreshed.repo.headCommit,
         steps,
         inspect: refreshed,
