@@ -124,6 +124,33 @@ function profileTone(item: AgentProfilePlanItem): "ok" | "warn" | "accent" {
   return item.action === "ok" ? "ok" : "accent";
 }
 
+function profileActionLabelKey(action: AgentProfilePlanItem["action"]): MessageKey {
+  switch (action) {
+    case "create":
+      return "profileActionCreate";
+    case "update":
+      return "profileActionUpdate";
+    case "delete":
+      return "profileActionDelete";
+    default:
+      return "profileActionOk";
+  }
+}
+
+function formatProfileDetail(
+  item: AgentProfilePlanItem,
+  t: (key: MessageKey) => string,
+): string {
+  if (item.action === "ok") return t("profileDetailOk");
+  if (item.action === "create") return t("profileDetailCreate");
+  if (item.action === "delete") return t("profileDetailDelete");
+  const match = item.detail.match(/^Update\s+(.+)$/i);
+  if (match) {
+    return `${t("profileDetailUpdatePrefix")}${match[1]}`;
+  }
+  return item.detail;
+}
+
 function externalRepoTone(item: ExternalGitRepoPlanItem): "ok" | "warn" | "danger" | "accent" {
   if (item.action === "error") return "danger";
   if (item.action === "skip") return "warn";
@@ -771,11 +798,12 @@ export function createFleetSyncScreen(openSettings: () => void) {
                     {item.name}
                   </Text>
                   <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-                    {item.model ? `${item.provider}/${item.model}` : item.provider} · {item.detail}
+                    {item.model ? `${item.provider}/${item.model}` : item.provider} ·{" "}
+                    {formatProfileDetail(item, t)}
                   </Text>
                 </View>
                 <StatusBadge
-                  text={item.action.toUpperCase()}
+                  text={t(profileActionLabelKey(item.action))}
                   tone={profileTone(item)}
                   colors={colors}
                 />

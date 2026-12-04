@@ -87,6 +87,14 @@ const ZH = {
   outcomeConflict: "需处理冲突",
   outcomeSkipped: "已跳过",
   outcomeError: "出错",
+  profileActionOk: "已同步",
+  profileActionCreate: "新增",
+  profileActionUpdate: "更新",
+  profileActionDelete: "移除",
+  profileDetailOk: "已同步",
+  profileDetailCreate: "将在本机新增该 Profile",
+  profileDetailUpdatePrefix: "更新字段：",
+  profileDetailDelete: "将移除仓库中不存在的 Profile（replace 模式）",
 };
 
 const EN: typeof ZH = {
@@ -175,6 +183,14 @@ const EN: typeof ZH = {
   outcomeConflict: "Conflict",
   outcomeSkipped: "Skipped",
   outcomeError: "Error",
+  profileActionOk: "OK",
+  profileActionCreate: "CREATE",
+  profileActionUpdate: "UPDATE",
+  profileActionDelete: "DELETE",
+  profileDetailOk: "In sync",
+  profileDetailCreate: "Create profile on this host",
+  profileDetailUpdatePrefix: "Update ",
+  profileDetailDelete: "Remove profile not in repository (replace mode)",
 };
 
 export type MessageKey = keyof typeof ZH;
