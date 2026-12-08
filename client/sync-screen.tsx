@@ -115,8 +115,24 @@ function pluginTone(item: PluginPlanItem): "ok" | "warn" | "accent" {
   return "accent";
 }
 
-function settingTone(item: SettingPlanItem): "ok" | "accent" {
+function settingTone(item: SettingPlanItem): "ok" | "warn" | "accent" {
+  if (item.action === "delete" || item.action === "local-only") return "warn";
   return item.action === "ok" ? "ok" : "accent";
+}
+
+function settingActionLabelKey(action: SettingPlanItem["action"]): MessageKey {
+  switch (action) {
+    case "create":
+      return "settingActionCreate";
+    case "update":
+      return "settingActionUpdate";
+    case "delete":
+      return "settingActionDelete";
+    case "local-only":
+      return "settingActionLocalOnly";
+    default:
+      return "settingActionOk";
+  }
 }
 
 function profileTone(item: AgentProfilePlanItem): "ok" | "warn" | "accent" {
@@ -396,6 +412,8 @@ export function createFleetSyncScreen(openSettings: () => void) {
     const hasConflict =
       autoSync?.lastOutcome === "conflict" ||
       (data.repo.behind > 0 && Boolean(autoSync?.localChangesDetected));
+    const hasLocalOnlySettings = data.settings.some((s) => s.action === "local-only");
+    const hasPendingLocalPush = Boolean(autoSync?.localChangesDetected) || hasLocalOnlySettings;
 
     const cardStyle = {
       backgroundColor: colors.surface1,
@@ -438,11 +456,19 @@ export function createFleetSyncScreen(openSettings: () => void) {
             </View>
             <StatusBadge
               text={
-                data.pendingChangesCount === 0
-                  ? t("inSync")
-                  : `${data.pendingChangesCount} ${t("pendingChanges")}`
+                data.pendingChangesCount > 0
+                  ? `${data.pendingChangesCount} ${t("pendingChanges")}`
+                  : hasPendingLocalPush
+                    ? t("localChangesBadge")
+                    : t("inSync")
               }
-              tone={data.pendingChangesCount === 0 ? "ok" : "accent"}
+              tone={
+                data.pendingChangesCount > 0
+                  ? "accent"
+                  : hasPendingLocalPush
+                    ? "warn"
+                    : "ok"
+              }
               colors={colors}
             />
           </View>
@@ -764,9 +790,18 @@ export function createFleetSyncScreen(openSettings: () => void) {
                 <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
                   {item.targetPath}
                 </Text>
+                {item.action === "delete" ? (
+                  <Text style={{ color: colors.statusWarning, fontSize: 12 }}>
+                    {t("settingDetailDelete")}
+                  </Text>
+                ) : item.action === "local-only" ? (
+                  <Text style={{ color: colors.statusWarning, fontSize: 12 }}>
+                    {t("settingDetailLocalOnly")}
+                  </Text>
+                ) : null}
               </View>
               <StatusBadge
-                text={item.action.toUpperCase()}
+                text={t(settingActionLabelKey(item.action))}
                 tone={settingTone(item)}
                 colors={colors}
               />

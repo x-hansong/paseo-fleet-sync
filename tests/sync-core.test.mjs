@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  applySync,
   buildExportedAgentProfilesPayload,
   canonicalizeContent,
   computeDiffPlans,
@@ -12,13 +13,17 @@ import {
   decideMutualSyncAction,
   evaluateLocalBaseline,
   expandHome,
+  exportAndPush,
   hasPluginUpdateAvailable,
   inspectExternalGitRepos,
   isUnsyncableLocalDirectoryPlugin,
+  listDeletedRepoPluginSettings,
   mergeAgentProfiles,
   normalizeAgentProfile,
   readPaseoConfigStrict,
+  readSyncState,
   resolveRepoContainedPath,
+  restoreBackup,
   syncExternalGitRepos,
   writeFileAtomic,
   writeSyncState,
@@ -1061,6 +1066,597 @@ test("agentProfiles hardening: v2 baseline preservation, strict config validatio
     assert.equal(privateAfter?.model, "local-secret");
     assert.equal(merged.nextProfiles.some((p) => p.name === "ExtraOld"), false);
     assert.equal(merged.nextProfiles.some((p) => p.name === "Shared"), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("repo-anchored baseline preserves local-only plugin settings for next export while remote deletions propagate cleanly", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-fleet-sync-localonly-"));
+  const bareRemote = path.join(tmp, "remote.git");
+  const writerRepo = path.join(tmp, "writer");
+  const hostRepo = path.join(tmp, "host-repo");
+  const homeDir = path.join(tmp, "home");
+  const paseoHome = path.join(homeDir, ".paseo");
+  const stateDir = path.join(tmp, "state");
+  const mockCliPath = path.join(tmp, "mock-paseo");
+
+  try {
+    fs.mkdirSync(path.join(paseoHome, "plugin-settings", "better-paseo-antigravity"), { recursive: true });
+    fs.mkdirSync(path.join(paseoHome, "plugin-settings", "turn-speed"), { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
+
+    const manifest = {
+      schemaVersion: 1,
+      selfPluginId: "paseo-fleet-sync",
+      plugins: {
+        enabled: [
+          {
+            id: "better-paseo-antigravity",
+            installSpec: "github:x-hansong/better-paseo-antigravity",
+            ref: "main",
+            revision: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+          },
+          {
+            id: "turn-speed",
+            installSpec: "drenalol/turn-speed",
+            revision: "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222",
+          },
+        ],
+        disabled: [],
+      },
+      settings: {
+        pluginSettings: {
+          excludePlugins: ["paseo-fleet-sync"],
+          excludeFiles: ["turn-speed/meter-state.json"],
+        },
+        externalFiles: [],
+        agentProfiles: {
+          repoPath: "settings/agent-profiles.json",
+          mergeMode: "merge-by-name",
+          excludeNames: [],
+        },
+      },
+    };
+
+    // 1. Seed bare remote with C1 (stall-recovery.json, old.json, rename-src.json)
+    runGit(["init", "--bare", "--initial-branch=main", bareRemote], tmp);
+    runGit(["clone", bareRemote, writerRepo], tmp);
+    runGit(["checkout", "-B", "main"], writerRepo);
+    fs.mkdirSync(path.join(writerRepo, "settings", "plugin-settings", "better-paseo-antigravity"), {
+      recursive: true,
+    });
+    fs.writeFileSync(path.join(writerRepo, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+    fs.writeFileSync(
+      path.join(writerRepo, "settings", "plugin-settings", "better-paseo-antigravity", "stall-recovery.json"),
+      JSON.stringify({ version: 1, values: { enabled: false } }, null, 2) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(writerRepo, "settings", "plugin-settings", "better-paseo-antigravity", "old.json"),
+      JSON.stringify({ version: 1, values: { obsolete: true } }, null, 2) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(writerRepo, "settings", "plugin-settings", "better-paseo-antigravity", "rename-src.json"),
+      JSON.stringify({ version: 1, values: { moved: 1 } }, null, 2) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(writerRepo, "settings", "agent-profiles.json"),
+      JSON.stringify({ version: 1, profiles: [] }, null, 2) + "\n",
+    );
+    runGit(["add", "-A"], writerRepo);
+    runGit(["commit", "-m", "C1 initial"], writerRepo);
+    const c1 = runGit(["rev-parse", "HEAD"], writerRepo);
+    runGit(["push", "-u", "origin", "main"], writerRepo);
+
+    // Clone C1 on host
+    runGit(["clone", bareRemote, hostRepo], tmp);
+
+    // 2. Peer host pushes C2: updates stall-recovery.json, deletes old.json, renames rename-src.json -> rename-dst.json
+    fs.writeFileSync(
+      path.join(writerRepo, "settings", "plugin-settings", "better-paseo-antigravity", "stall-recovery.json"),
+      JSON.stringify({ version: 1, values: { enabled: true } }, null, 2) + "\n",
+    );
+    fs.unlinkSync(
+      path.join(writerRepo, "settings", "plugin-settings", "better-paseo-antigravity", "old.json"),
+    );
+    fs.renameSync(
+      path.join(writerRepo, "settings", "plugin-settings", "better-paseo-antigravity", "rename-src.json"),
+      path.join(writerRepo, "settings", "plugin-settings", "better-paseo-antigravity", "rename-dst.json"),
+    );
+    runGit(["add", "-A"], writerRepo);
+    runGit(["commit", "-m", "C2 update, delete old, rename"], writerRepo);
+    const c2 = runGit(["rev-parse", "HEAD"], writerRepo);
+    runGit(["push", "origin", "main"], writerRepo);
+
+    // Verify listDeletedRepoPluginSettings detects both deleted & renamed-from files (and distinguishes unavailable history)
+    const deletedFromWriter = await listDeletedRepoPluginSettings(writerRepo, c1, c2, process.env);
+    assert.equal(deletedFromWriter.status, "ok");
+    assert.deepEqual(
+      [...deletedFromWriter.deleted].sort(),
+      ["better-paseo-antigravity/old.json", "better-paseo-antigravity/rename-src.json"],
+    );
+    const deletedSameCommit = await listDeletedRepoPluginSettings(writerRepo, c2, c2, process.env);
+    assert.equal(deletedSameCommit.status, "ok");
+    assert.equal(deletedSameCommit.deleted.size, 0);
+    const deletedNoBaseline = await listDeletedRepoPluginSettings(writerRepo, null, c2, process.env);
+    assert.equal(deletedNoBaseline.status, "no-baseline");
+    const deletedNoHead = await listDeletedRepoPluginSettings(writerRepo, c1, null, process.env);
+    assert.equal(deletedNoHead.status, "unavailable");
+    const deletedUnknown = await listDeletedRepoPluginSettings(
+      writerRepo,
+      "0000000000000000000000000000000000000000",
+      c2,
+      process.env,
+    );
+    assert.equal(deletedUnknown.status, "unavailable");
+    assert.equal(deletedUnknown.deleted.size, 0);
+    // With baseline.trackedPluginSettings recorded, deletions are detected even when git commit C1 is unreachable (shallow clone)
+    const deletedFromTrackedList = await listDeletedRepoPluginSettings(
+      writerRepo,
+      "0000000000000000000000000000000000000000",
+      c2,
+      process.env,
+      {
+        baselineTrackedPluginSettings: [
+          "better-paseo-antigravity/stall-recovery.json",
+          "better-paseo-antigravity/old.json",
+          "better-paseo-antigravity/rename-src.json",
+        ],
+        manifest,
+      },
+    );
+    assert.equal(deletedFromTrackedList.status, "ok");
+    assert.deepEqual(
+      [...deletedFromTrackedList.deleted].sort(),
+      ["better-paseo-antigravity/old.json", "better-paseo-antigravity/rename-src.json"],
+    );
+
+    // 3. Host starts at C1 with local-only mcp-lazy-proxy.json + host-only agent profile + excluded meter-state.json
+    fs.writeFileSync(
+      path.join(paseoHome, "config.json"),
+      JSON.stringify(
+        {
+          version: 1,
+          pluginsEnabled: true,
+          daemon: {
+            agentProfiles: [
+              { id: "local_mac_only", name: "Mac Only", provider: "opencode", model: "local/mlx" },
+            ],
+          },
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(paseoHome, "plugin-settings", "better-paseo-antigravity", "stall-recovery.json"),
+      JSON.stringify({ version: 1, values: { enabled: false } }, null, 2) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(paseoHome, "plugin-settings", "better-paseo-antigravity", "old.json"),
+      JSON.stringify({ version: 1, values: { obsolete: true } }, null, 2) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(paseoHome, "plugin-settings", "better-paseo-antigravity", "rename-src.json"),
+      JSON.stringify({ version: 1, values: { moved: 1 } }, null, 2) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(paseoHome, "plugin-settings", "better-paseo-antigravity", "mcp-lazy-proxy.json"),
+      JSON.stringify({ version: 1, values: { enabled: true } }, null, 2) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(paseoHome, "plugin-settings", "turn-speed", "meter-state.json"),
+      JSON.stringify({ tokPerSec: 99 }),
+    );
+
+    const installedPlugins = [
+      {
+        id: "better-paseo-antigravity",
+        enabled: true,
+        status: "running",
+        installation: {
+          identity: { kind: "git" },
+          currentRevision: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+        },
+      },
+      {
+        id: "turn-speed",
+        enabled: true,
+        status: "running",
+        installation: {
+          identity: { kind: "git" },
+          currentRevision: "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222",
+        },
+      },
+      {
+        id: "paseo-fleet-sync",
+        enabled: true,
+        status: "running",
+        installation: { identity: { kind: "git" }, currentRevision: "cccc3333" },
+      },
+    ];
+
+    // Write C1 baseline + conflict state (simulating concurrent remote push + local mcp-lazy-proxy.json creation)
+    const c1BaselineSnap = computeLocalSnapshot(manifest, installedPlugins, {
+      paseoHome,
+      homeDir,
+      repoPath: hostRepo,
+      repoTrackedOnly: true,
+    });
+    writeSyncState(stateDir, {
+      version: 1,
+      baseline: {
+        commit: c1,
+        shortCommit: c1.slice(0, 7),
+        snapshotVersion: 2,
+        syncPluginRevisions: true,
+        syncAgentProfiles: true,
+        snapshotHash: c1BaselineSnap.hash,
+        agentProfilesHash: c1BaselineSnap.agentProfilesHash,
+        recordedAt: new Date().toISOString(),
+      },
+      pendingApplyCommit: null,
+      pendingSelfRevision: null,
+      pendingDaemonReload: false,
+      lastRunAt: new Date().toISOString(),
+      lastOutcome: "conflict",
+      lastMessage: "Simulated conflict",
+      lastCommit: c1.slice(0, 7),
+    });
+
+    // Build a lightweight mock paseo CLI script for end-to-end applySync + restoreBackup
+    const cliLogFile = path.join(tmp, "cli.log");
+    fs.writeFileSync(
+      mockCliPath,
+      [
+        `#!${process.execPath}`,
+        'const fs = require("node:fs");',
+        `const logFile = ${JSON.stringify(cliLogFile)};`,
+        `const paseoHome = ${JSON.stringify(paseoHome)};`,
+        `const plugins = ${JSON.stringify(installedPlugins)};`,
+        "const args = process.argv.slice(2);",
+        'fs.appendFileSync(logFile, args.join(" ") + "\\n");',
+        'if (args[0] === "--version") { console.log("0.20.1"); process.exit(0); }',
+        'if (args[0] === "daemon" && args[1] === "status") { console.log(JSON.stringify({ home: paseoHome, hostname: "test-host", daemonVersion: "0.20.1" })); process.exit(0); }',
+        'if (args[0] === "plugin" && args[1] === "ls") { console.log(JSON.stringify(plugins)); process.exit(0); }',
+        'console.log("{}");',
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const runtimeOpts = {
+      repoPath: hostRepo,
+      repoUrl: bareRemote,
+      cliPath: mockCliPath,
+      homeDir,
+      paseoHome,
+      stateDir,
+      syncPluginRevisions: true,
+      syncAgentProfiles: true,
+    };
+
+    // 4. User resolves conflict via Pull & Apply
+    const applyRes = await applySync(runtimeOpts, { pullFirst: true, detachedSelfUpdate: false });
+    assert.equal(applyRes.ok, true);
+    assert.ok(applyRes.backupId);
+
+    // Remote update applied, remote deletions removed, rename destination created, local-only file preserved!
+    assert.deepEqual(
+      JSON.parse(
+        fs.readFileSync(
+          path.join(paseoHome, "plugin-settings", "better-paseo-antigravity", "stall-recovery.json"),
+          "utf8",
+        ),
+      ),
+      { values: { enabled: true }, version: 1 },
+    );
+    assert.equal(
+      fs.existsSync(path.join(paseoHome, "plugin-settings", "better-paseo-antigravity", "old.json")),
+      false,
+    );
+    assert.equal(
+      fs.existsSync(path.join(paseoHome, "plugin-settings", "better-paseo-antigravity", "rename-src.json")),
+      false,
+    );
+    assert.equal(
+      fs.existsSync(path.join(paseoHome, "plugin-settings", "better-paseo-antigravity", "rename-dst.json")),
+      true,
+    );
+    assert.equal(
+      fs.existsSync(path.join(paseoHome, "plugin-settings", "better-paseo-antigravity", "mcp-lazy-proxy.json")),
+      true,
+    );
+
+    // Conflict banner cleared, local-only file surfaced in settings plan, AND NOT swallowed into baseline!
+    const stateAfterApply = readSyncState(stateDir);
+    assert.equal(stateAfterApply.lastOutcome, "pulled-and-applied");
+    assert.equal(stateAfterApply.baseline?.commit, c2);
+
+    const settingsByLabel = Object.fromEntries(applyRes.inspect.settings.map((s) => [s.label, s.action]));
+    assert.equal(settingsByLabel["plugin-settings/better-paseo-antigravity/stall-recovery.json"], "ok");
+    assert.equal(settingsByLabel["plugin-settings/better-paseo-antigravity/rename-dst.json"], "ok");
+    assert.equal(settingsByLabel["plugin-settings/better-paseo-antigravity/mcp-lazy-proxy.json"], "local-only");
+    assert.equal(settingsByLabel["plugin-settings/better-paseo-antigravity/old.json"], undefined);
+    assert.equal(settingsByLabel["plugin-settings/turn-speed/meter-state.json"], undefined);
+    assert.equal(applyRes.inspect.pendingChangesCount, 0);
+    assert.equal(applyRes.inspect.autoSync?.localChangesDetected, true);
+
+    // Evaluate baseline: coreChanged is true (due to mcp-lazy-proxy.json), while host-only agentProfiles are NOT flagged!
+    const evalAfterApply = evaluateLocalBaseline(stateDir, manifest, installedPlugins, {
+      paseoHome,
+      homeDir,
+      syncPluginRevisions: true,
+      syncAgentProfiles: true,
+    });
+    assert.equal(evalAfterApply.coreChanged, true);
+    assert.equal(evalAfterApply.profilesChanged, false);
+    assert.equal(evalAfterApply.localChanged, true);
+
+    // Next mutual sync cycle will automatically export & push mcp-lazy-proxy.json!
+    const nextDecision = decideMutualSyncAction({
+      hasBaseline: evalAfterApply.hasBaseline,
+      localChanged: evalAfterApply.localChanged,
+      remoteChanged: false,
+      localRepoAhead: false,
+      pendingChangesCount: applyRes.inspect.pendingChangesCount,
+      baselineCommitMatchesHead: true,
+      resumingInterruptedApply: false,
+      allowPullApply: true,
+      allowExportPush: true,
+    });
+    assert.equal(nextDecision.action, "export-push");
+
+    // 5. Restore backup brings back deleted old.json & rename-src.json and reverts stall-recovery.json
+    const restoreRes = await restoreBackup(applyRes.backupId, runtimeOpts);
+    assert.equal(restoreRes.ok, true);
+    assert.equal(
+      fs.existsSync(path.join(paseoHome, "plugin-settings", "better-paseo-antigravity", "old.json")),
+      true,
+    );
+    assert.equal(
+      fs.existsSync(path.join(paseoHome, "plugin-settings", "better-paseo-antigravity", "rename-src.json")),
+      true,
+    );
+    assert.equal(
+      fs.existsSync(path.join(paseoHome, "plugin-settings", "better-paseo-antigravity", "rename-dst.json")),
+      false,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("deletion hardening: case-aliased inode guard, symlink boundary, unavailable history fallback, POSIX backslash safety, and interrupted reload recovery", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-fleet-sync-delhard-"));
+  const homeDir = path.join(tmp, "home");
+  const paseoHome = path.join(homeDir, ".paseo");
+  const repoPath = path.join(tmp, "repo");
+  const stateDir = path.join(tmp, "state");
+  const outsideDir = path.join(tmp, "outside");
+  const mockCliPath = path.join(tmp, "mock-paseo");
+  const failMarker = path.join(tmp, "fail-reload-once");
+  const reloadLog = path.join(tmp, "reloads.log");
+
+  try {
+    fs.mkdirSync(path.join(paseoHome, "plugin-settings", "alpha"), { recursive: true });
+    fs.mkdirSync(path.join(repoPath, "settings", "plugin-settings", "alpha"), { recursive: true });
+    fs.mkdirSync(path.join(repoPath, "settings", "plugin-settings", "symplug"), { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    // 1. Hardlink simulates case-only rename on case-insensitive FS (Config.json and config.json share inode),
+    //    while distinct-named hardlink (alias.json) must STILL propagate deletions cleanly.
+    const configLower = path.join(paseoHome, "plugin-settings", "alpha", "config.json");
+    const configUpper = path.join(paseoHome, "plugin-settings", "alpha", "Config.json");
+    const distinctHardlink = path.join(paseoHome, "plugin-settings", "alpha", "alias.json");
+    fs.writeFileSync(configLower, JSON.stringify({ ok: true }) + "\n");
+    fs.linkSync(configLower, configUpper);
+    fs.linkSync(configLower, distinctHardlink);
+    fs.writeFileSync(
+      path.join(repoPath, "settings", "plugin-settings", "alpha", "config.json"),
+      JSON.stringify({ ok: true }) + "\n",
+    );
+
+    // 2. Symlinked plugin-settings directory pointing outside $PASEO_HOME/plugin-settings
+    const outsideSecret = path.join(outsideDir, "secret.json");
+    fs.writeFileSync(outsideSecret, JSON.stringify({ secret: true }) + "\n");
+    fs.symlinkSync(outsideDir, path.join(paseoHome, "plugin-settings", "symplug"));
+
+    const manifest = {
+      schemaVersion: 1,
+      selfPluginId: "paseo-fleet-sync",
+      plugins: {
+        enabled: [
+          { id: "alpha", installSpec: "github:me/alpha", ref: "main" },
+          { id: "symplug", installSpec: "github:me/symplug", ref: "main" },
+        ],
+        disabled: [],
+      },
+      settings: {
+        pluginSettings: { excludePlugins: ["paseo-fleet-sync"], excludeFiles: [] },
+        externalFiles: [],
+      },
+    };
+    const installed = [
+      { id: "alpha", enabled: true, status: "running", installation: { identity: { kind: "git" } } },
+      { id: "symplug", enabled: true, status: "running", installation: { identity: { kind: "git" } } },
+      { id: "paseo-fleet-sync", enabled: true, status: "running", installation: { identity: { kind: "git" } } },
+    ];
+
+    const plan = computeDiffPlans(manifest, installed, {
+      repoPath,
+      paseoHome,
+      homeDir,
+      deletedRepoPluginSettings: new Set(["alpha/Config.json", "alpha/alias.json", "symplug/secret.json"]),
+    });
+    const byLabel = Object.fromEntries(plan.settingsPlan.map((s) => [s.label, s.action]));
+    // Case-aliased inode must NOT be scheduled for delete or local-only
+    assert.equal(byLabel["plugin-settings/alpha/config.json"], "ok");
+    assert.equal(byLabel["plugin-settings/alpha/Config.json"], undefined);
+    // Distinct-named hardlink MUST still be scheduled for delete
+    assert.equal(byLabel["plugin-settings/alpha/alias.json"], "delete");
+    // Symlinked plugin directory must NOT be scheduled for delete OR hashed into local snapshot
+    assert.equal(byLabel["plugin-settings/symplug/secret.json"], undefined);
+    const snapWithSymlink = computeLocalSnapshot(manifest, installed, { paseoHome, homeDir });
+    assert.equal(snapWithSymlink.snapshot.files["settings/plugin-settings/symplug/secret.json"], undefined);
+    fs.unlinkSync(configUpper);
+    fs.unlinkSync(distinctHardlink);
+
+    // 3. POSIX literal backslash filename in git diff does NOT rewrite `\` to `/`
+    runGit(["init", "-b", "main"], repoPath);
+    fs.writeFileSync(path.join(repoPath, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+    if (process.platform !== "win32") {
+      fs.writeFileSync(
+        path.join(repoPath, "settings", "plugin-settings", "alpha", "foo\\bar.json"),
+        JSON.stringify({ literalBackslash: true }) + "\n",
+      );
+    }
+    fs.writeFileSync(
+      path.join(repoPath, "settings", "plugin-settings", "alpha", "to-delete.json"),
+      JSON.stringify({ gone: true }) + "\n",
+    );
+    runGit(["add", "-A"], repoPath);
+    runGit(["commit", "-m", "c1"], repoPath);
+    const c1 = runGit(["rev-parse", "HEAD"], repoPath);
+
+    if (process.platform !== "win32") {
+      fs.unlinkSync(path.join(repoPath, "settings", "plugin-settings", "alpha", "foo\\bar.json"));
+    }
+    fs.unlinkSync(path.join(repoPath, "settings", "plugin-settings", "alpha", "to-delete.json"));
+    runGit(["add", "-A"], repoPath);
+    runGit(["commit", "-m", "c2"], repoPath);
+    const c2 = runGit(["rev-parse", "HEAD"], repoPath);
+
+    if (process.platform !== "win32") {
+      const delCheck = await listDeletedRepoPluginSettings(repoPath, c1, c2, process.env);
+      assert.equal(delCheck.status, "ok");
+      assert.equal(delCheck.deleted.has("alpha/foo\\bar.json"), true);
+      assert.equal(delCheck.deleted.has("alpha/foo/bar.json"), false);
+    }
+
+    // 4. Unavailable deletion history (missing baseline commit) falls back safely without resurrecting old files
+    fs.writeFileSync(
+      path.join(paseoHome, "config.json"),
+      JSON.stringify({ version: 1, pluginsEnabled: true }, null, 2) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(paseoHome, "plugin-settings", "alpha", "to-delete.json"),
+      JSON.stringify({ gone: true }) + "\n",
+    );
+    fs.writeFileSync(
+      mockCliPath,
+      [
+        `#!${process.execPath}`,
+        'const fs = require("node:fs");',
+        `const paseoHome = ${JSON.stringify(paseoHome)};`,
+        `const plugins = ${JSON.stringify(installed)};`,
+        `const failMarker = ${JSON.stringify(failMarker)};`,
+        `const reloadLog = ${JSON.stringify(reloadLog)};`,
+        "const args = process.argv.slice(2);",
+        'if (args[0] === "--version") { console.log("0.20.1"); process.exit(0); }',
+        'if (args[0] === "daemon" && args[1] === "status") { console.log(JSON.stringify({ home: paseoHome, hostname: "test-host", daemonVersion: "0.20.1" })); process.exit(0); }',
+        'if (args[0] === "plugin" && args[1] === "ls") { console.log(JSON.stringify(plugins)); process.exit(0); }',
+        'if (args[0] === "plugin" && args[1] === "reload") {',
+        '  if (fs.existsSync(failMarker)) { fs.unlinkSync(failMarker); console.error("transient reload failure"); process.exit(1); }',
+        '  fs.appendFileSync(reloadLog, args[2] + "\\n");',
+        '  console.log("{}"); process.exit(0);',
+        "}",
+        'console.log("{}");',
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const runtimeOpts = {
+      repoPath,
+      cliPath: mockCliPath,
+      homeDir,
+      paseoHome,
+      stateDir,
+      syncPluginRevisions: false,
+      syncAgentProfiles: false,
+    };
+
+    // Unreachable baseline commit -> applySync must NOT delete to-delete.json AND must NOT leave localChangesDetected=true (no zombie resurrection)
+    writeSyncState(stateDir, {
+      version: 1,
+      baseline: {
+        commit: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        shortCommit: "deadbee",
+        snapshotVersion: 2,
+        syncPluginRevisions: false,
+        syncAgentProfiles: false,
+        snapshotHash: "stale-hash",
+        recordedAt: new Date().toISOString(),
+      },
+      pendingApplyCommit: null,
+      pendingSelfRevision: null,
+      pendingDaemonReload: false,
+      pendingReloadPlugins: [],
+      lastRunAt: null,
+      lastOutcome: "idle",
+      lastMessage: null,
+      lastCommit: null,
+    });
+
+    const unavailableRes = await applySync(runtimeOpts, { pullFirst: false, detachedSelfUpdate: false });
+    assert.equal(unavailableRes.ok, true);
+    assert.equal(fs.existsSync(path.join(paseoHome, "plugin-settings", "alpha", "to-delete.json")), true);
+    assert.equal(unavailableRes.inspect.autoSync?.localChangesDetected, false);
+
+    // 5. Interrupted apply after deletion persists pendingReloadPlugins and completes reload on retry
+    writeSyncState(stateDir, {
+      version: 1,
+      baseline: {
+        commit: c1,
+        shortCommit: c1.slice(0, 7),
+        snapshotVersion: 2,
+        syncPluginRevisions: false,
+        syncAgentProfiles: false,
+        snapshotHash: "c1-hash",
+        recordedAt: new Date().toISOString(),
+      },
+      pendingApplyCommit: null,
+      pendingSelfRevision: null,
+      pendingDaemonReload: false,
+      pendingReloadPlugins: [],
+      lastRunAt: null,
+      lastOutcome: "idle",
+      lastMessage: null,
+      lastCommit: c1.slice(0, 7),
+    });
+    fs.writeFileSync(failMarker, "1");
+
+    await assert.rejects(
+      () => applySync(runtimeOpts, { pullFirst: false, detachedSelfUpdate: false }),
+      /transient reload failure/,
+    );
+    // File was deleted on disk, reload failed, and pendingReloadPlugins persisted ["alpha"]
+    assert.equal(fs.existsSync(path.join(paseoHome, "plugin-settings", "alpha", "to-delete.json")), false);
+    assert.deepEqual(readSyncState(stateDir).pendingReloadPlugins, ["alpha"]);
+
+    // A manual export in between must NOT silently clear pendingReloadPlugins, AND must NOT exfiltrate symplug/secret.json,
+    // AND must preserve existing repo casing when local file differs only in case (Config.json -> repo config.json).
+    fs.renameSync(configLower, configUpper);
+    const exportBetween = await exportAndPush(runtimeOpts, { push: false });
+    assert.equal(exportBetween.ok, true);
+    assert.deepEqual(readSyncState(stateDir).pendingReloadPlugins, ["alpha"]);
+    assert.equal(
+      fs.existsSync(path.join(repoPath, "settings", "plugin-settings", "alpha", "config.json")),
+      true,
+    );
+    assert.equal(
+      fs.existsSync(path.join(repoPath, "settings", "plugin-settings", "symplug", "secret.json")),
+      false,
+    );
+
+    // Retry enters no-op settings branch yet STILL reloads "alpha" and clears pendingReloadPlugins!
+    const retryRes = await applySync(runtimeOpts, { pullFirst: false, detachedSelfUpdate: false });
+    assert.equal(retryRes.ok, true);
+    assert.deepEqual(retryRes.reloadedPlugins, ["alpha"]);
+    assert.deepEqual(readSyncState(stateDir).pendingReloadPlugins, []);
+    assert.equal(fs.readFileSync(reloadLog, "utf8").trim(), "alpha");
+    // Outside symlink target was never touched
+    assert.equal(fs.existsSync(outsideSecret), true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

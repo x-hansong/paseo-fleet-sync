@@ -25,7 +25,7 @@ export const pluginPlanItemSchema = z.object({
   detail: z.string(),
 });
 
-export const settingActionSchema = z.enum(["ok", "create", "update"]);
+export const settingActionSchema = z.enum(["ok", "create", "update", "delete", "local-only"]);
 
 export const agentProfileActionSchema = z.enum(["ok", "create", "update", "delete"]);
 

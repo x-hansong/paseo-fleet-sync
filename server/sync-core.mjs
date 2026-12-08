@@ -875,10 +875,207 @@ export function buildExportedAgentProfilesPayload(localRawProfiles, existingRepo
 }
 
 /**
+ * Return `dev:ino` identity for an existing path (following symlinks to the target file),
+ * or `null` if the path cannot be stat'd. Used to prevent case-only rename deletion
+ * on case-insensitive filesystems (e.g. macOS APFS).
+ * @param {string} filePath
+ * @returns {string | null}
+ */
+function getFileInodeKey(filePath) {
+  try {
+    const st = fs.statSync(filePath);
+    return `${st.dev}:${st.ino}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verify that `candidatePath` is a real non-symlink file strictly inside `rootDir`
+ * with no symlink traversal escaping `rootDir`.
+ * @param {string} rootDir
+ * @param {string} candidatePath
+ * @returns {boolean}
+ */
+function isRealFileStrictlyInside(rootDir, candidatePath) {
+  try {
+    if (!fs.existsSync(rootDir) || !fs.existsSync(candidatePath)) return false;
+    const lst = fs.lstatSync(candidatePath);
+    if (lst.isSymbolicLink() || !lst.isFile()) return false;
+    const realRoot = fs.realpathSync(rootDir);
+    const realTarget = fs.realpathSync(candidatePath);
+    const rel = path.relative(realRoot, realTarget);
+    return Boolean(rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verify that `localPluginSettingsRoot/<pluginId>` is a real non-symlink directory
+ * strictly contained inside `localPluginSettingsRoot`.
+ * Used consistently across diffing, snapshotting, and exporting so a symlinked
+ * plugin-settings directory can neither be deleted outside bounds nor exfiltrated.
+ * @param {string} localPluginSettingsRoot
+ * @param {string} pluginId
+ * @returns {boolean}
+ */
+function isSafeLocalPluginSettingsDir(localPluginSettingsRoot, pluginId) {
+  if (!pluginId || pluginId.includes("/") || pluginId.includes("\\") || pluginId === "." || pluginId === "..") {
+    return false;
+  }
+  const localDir = path.join(localPluginSettingsRoot, pluginId);
+  if (!fs.existsSync(localDir)) return false;
+  try {
+    const lst = fs.lstatSync(localDir);
+    if (lst.isSymbolicLink() || !lst.isDirectory()) return false;
+    const realRoot = fs.realpathSync(localPluginSettingsRoot);
+    const realDir = fs.realpathSync(localDir);
+    const rel = path.relative(realRoot, realDir);
+    return Boolean(rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * List all non-excluded repo-relative plugin-settings paths (`<pluginId>/<rel>`)
+ * currently present in `repoPath/settings/plugin-settings` for enabled plugins in `manifest`.
+ * Stored in `baseline.trackedPluginSettings` so remote deletions remain detectable even
+ * across shallow clones or rewritten Git history.
+ * @param {string} repoPath
+ * @param {any} manifest
+ * @returns {string[]}
+ */
+function listRepoTrackedPluginSettings(repoPath, manifest) {
+  const selfId = manifest.selfPluginId || DEFAULT_SELF_PLUGIN_ID;
+  const enabledList = Array.isArray(manifest.plugins?.enabled) ? manifest.plugins.enabled : [];
+  const enabledIdSet = new Set(enabledList.map((p) => p?.id).filter((id) => id && id !== selfId));
+  const excludePlugins = new Set([
+    selfId,
+    ...(manifest.settings?.pluginSettings?.excludePlugins ?? []),
+  ]);
+  const excludeFiles = new Set(manifest.settings?.pluginSettings?.excludeFiles ?? []);
+  const repoPluginSettingsRoot = path.join(repoPath, "settings", "plugin-settings");
+  const tracked = [];
+  for (const rel of walkFilesRel(repoPluginSettingsRoot)) {
+    const [pluginId, ...restParts] = rel.split("/");
+    if (!pluginId || restParts.length === 0) continue;
+    if (excludePlugins.has(pluginId)) continue;
+    if (excludeFiles.has(rel)) continue;
+    if (!enabledIdSet.has(pluginId)) continue;
+    tracked.push(rel);
+  }
+  return tracked.sort();
+}
+
+/**
+ * Return repo-relative plugin-settings paths (`<pluginId>/<rel>`) that were deleted
+ * between `fromCommit` and `toCommit` in the config repository.
+ * Uses `--no-renames` so renamed files are always reported as deleted at their old path.
+ * Distinguishes:
+ * - `no-baseline`: no baseline commit recorded yet (`!fromCommit`)
+ * - `ok`: deletion set is authoritative (same commit, baseline tracked list, or git diff succeeded)
+ * - `unavailable`: baseline exists but HEAD is missing or commit history is unreachable and no tracked list exists
+ * @param {string} repoPath
+ * @param {string | null | undefined} fromCommit
+ * @param {string | null | undefined} toCommit
+ * @param {NodeJS.ProcessEnv} env
+ * @param {{ baselineTrackedPluginSettings?: string[] | null; manifest?: any }} [fallbackCtx]
+ * @returns {Promise<{ status: "ok" | "no-baseline" | "unavailable"; deleted: Set<string>; reason?: string }>}
+ */
+export async function listDeletedRepoPluginSettings(repoPath, fromCommit, toCommit, env, fallbackCtx = {}) {
+  /** @type {Set<string>} */
+  const deleted = new Set();
+  if (!fromCommit) {
+    return { status: "no-baseline", deleted };
+  }
+  if (!toCommit) {
+    return { status: "unavailable", deleted, reason: "Unable to resolve repository HEAD commit" };
+  }
+  if (fromCommit === toCommit) {
+    return { status: "ok", deleted };
+  }
+  // Prefer the recorded baseline tracked file list when available: works even on shallow
+  // clones or squashed/rebased histories with zero git subprocess dependency.
+  if (Array.isArray(fallbackCtx.baselineTrackedPluginSettings) && fallbackCtx.manifest) {
+    const currentRepoTracked = new Set(listRepoTrackedPluginSettings(repoPath, fallbackCtx.manifest));
+    for (const rel of fallbackCtx.baselineTrackedPluginSettings) {
+      if (typeof rel !== "string" || !rel) continue;
+      if (!currentRepoTracked.has(rel)) {
+        deleted.add(rel);
+      }
+    }
+    return { status: "ok", deleted };
+  }
+  if (!fs.existsSync(path.join(repoPath, ".git"))) {
+    return { status: "unavailable", deleted, reason: "Repository .git directory missing" };
+  }
+
+  try {
+    await runCmd("git", ["-C", repoPath, "cat-file", "-e", `${fromCommit}^{commit}`], {
+      env,
+      timeoutMs: 10_000,
+    });
+    await runCmd("git", ["-C", repoPath, "cat-file", "-e", `${toCommit}^{commit}`], {
+      env,
+      timeoutMs: 10_000,
+    });
+  } catch (err) {
+    return {
+      status: "unavailable",
+      deleted,
+      reason: `Baseline commit ${fromCommit.slice(0, 8)} or HEAD ${toCommit.slice(0, 8)} is unreachable in git history (${err instanceof Error ? err.message : String(err)})`,
+    };
+  }
+
+  try {
+    const res = await runCmd(
+      "git",
+      [
+        "-C",
+        repoPath,
+        "diff",
+        "--no-renames",
+        "--name-only",
+        "--diff-filter=D",
+        "-z",
+        fromCommit,
+        toCommit,
+        "--",
+        "settings/plugin-settings",
+      ],
+      { env, timeoutMs: 15_000 },
+    );
+    const prefix = "settings/plugin-settings/";
+    // Git `-z` always emits POSIX `/` separators on all platforms; do NOT rewrite `\`
+    // so POSIX filenames containing literal backslashes are never mis-mapped.
+    for (const rawEntry of res.stdout.split("\0")) {
+      if (!rawEntry || !rawEntry.startsWith(prefix)) continue;
+      const rel = rawEntry.slice(prefix.length);
+      const parts = rel.split("/");
+      if (parts.length < 2) continue;
+      if (parts.some((seg) => !seg || seg === "." || seg === ".." || seg.startsWith("."))) {
+        continue;
+      }
+      deleted.add(rel);
+    }
+  } catch (err) {
+    return {
+      status: "unavailable",
+      deleted,
+      reason: `git diff failed while inspecting deleted plugin settings: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  return { status: "ok", deleted };
+}
+
+/**
  * Compute desired plugin, setting, and agentProfile plans without mutating anything.
  * @param {any} manifest
  * @param {any[]} installedPlugins
- * @param {{ repoPath: string; paseoHome: string; homeDir: string; syncPluginRevisions?: boolean; syncAgentProfiles?: boolean }} ctx
+ * @param {{ repoPath: string; paseoHome: string; homeDir: string; syncPluginRevisions?: boolean; syncAgentProfiles?: boolean; deletedRepoPluginSettings?: Iterable<string> }} ctx
  */
 export function computeDiffPlans(manifest, installedPlugins, ctx) {
   const selfId = manifest.selfPluginId || DEFAULT_SELF_PLUGIN_ID;
@@ -1073,7 +1270,11 @@ export function computeDiffPlans(manifest, installedPlugins, ctx) {
   const enabledIdSet = new Set(enabledList.map((p) => p.id));
 
   const repoPluginSettingsRoot = path.join(ctx.repoPath, "settings", "plugin-settings");
+  const localPluginSettingsRoot = path.join(ctx.paseoHome, "plugin-settings");
   const relFiles = walkFilesRel(repoPluginSettingsRoot);
+  const repoTrackedRels = new Set();
+  /** @type {Map<string, Set<string>>} */
+  const repoTrackedLowerToInodes = new Map();
 
   for (const rel of relFiles) {
     const [pluginId, ...restParts] = rel.split("/");
@@ -1081,9 +1282,10 @@ export function computeDiffPlans(manifest, installedPlugins, ctx) {
     if (excludePlugins.has(pluginId)) continue;
     if (excludeFiles.has(rel)) continue;
     if (!enabledIdSet.has(pluginId)) continue;
+    repoTrackedRels.add(rel);
 
     const repoFile = path.join(repoPluginSettingsRoot, rel);
-    const targetFile = path.join(ctx.paseoHome, "plugin-settings", rel);
+    const targetFile = path.join(localPluginSettingsRoot, rel);
     const desiredRaw = fs.readFileSync(repoFile, "utf8");
     const desiredCanon = canonicalizeContent(desiredRaw, repoFile);
 
@@ -1098,6 +1300,13 @@ export function computeDiffPlans(manifest, installedPlugins, ctx) {
         summary: "Create missing plugin settings file",
       });
     } else {
+      const inodeKey = getFileInodeKey(targetFile);
+      if (inodeKey) {
+        const lower = rel.toLowerCase();
+        const set = repoTrackedLowerToInodes.get(lower) ?? new Set();
+        set.add(inodeKey);
+        repoTrackedLowerToInodes.set(lower, set);
+      }
       const currentRaw = fs.readFileSync(targetFile, "utf8");
       const currentCanon = canonicalizeContent(currentRaw, targetFile);
       if (currentCanon !== desiredCanon) {
@@ -1119,6 +1328,51 @@ export function computeDiffPlans(manifest, installedPlugins, ctx) {
           targetPath: targetFile,
           action: "ok",
           summary: "In sync",
+        });
+      }
+    }
+  }
+
+  // Detect local plugin-settings files absent from the repository:
+  // - If deleted in repo between baseline and HEAD (and strictly inside plugin-settings,
+  //   not a case-only alias of a repo-tracked file on case-insensitive FS) -> mark "delete".
+  // - Otherwise -> mark "local-only" (surfaces un-exported local additions instead of hiding them).
+  const deletedRepoSettings = new Set(ctx.deletedRepoPluginSettings ?? []);
+  for (const pluginId of [...enabledIdSet].sort()) {
+    if (excludePlugins.has(pluginId)) continue;
+    if (!isSafeLocalPluginSettingsDir(localPluginSettingsRoot, pluginId)) continue;
+    const localDir = path.join(localPluginSettingsRoot, pluginId);
+    for (const relInPlugin of walkFilesRel(localDir)) {
+      const rel = `${pluginId}/${relInPlugin}`;
+      if (excludeFiles.has(rel)) continue;
+      if (repoTrackedRels.has(rel)) continue;
+      const targetFile = path.join(localPluginSettingsRoot, rel);
+      // On case-insensitive filesystems (e.g. macOS APFS), a case-only rename such as
+      // Config.json -> config.json matches BOTH case-insensitively AND by inode.
+      // Distinct-named hardlinks on case-sensitive FS (a.json vs b.json) do NOT match
+      // case-insensitively and still propagate deletions cleanly.
+      const localInode = getFileInodeKey(targetFile);
+      const caseAliasInodes = repoTrackedLowerToInodes.get(rel.toLowerCase());
+      if (localInode && caseAliasInodes?.has(localInode)) continue;
+      if (deletedRepoSettings.has(rel) && isRealFileStrictlyInside(localPluginSettingsRoot, targetFile)) {
+        settingsPlan.push({
+          kind: "plugin-setting",
+          pluginId,
+          label: `plugin-settings/${rel}`,
+          repoPath: `settings/plugin-settings/${rel}`,
+          targetPath: targetFile,
+          action: "delete",
+          summary: "Remove plugin settings deleted in repository",
+        });
+      } else {
+        settingsPlan.push({
+          kind: "plugin-setting",
+          pluginId,
+          label: `plugin-settings/${rel}`,
+          repoPath: `settings/plugin-settings/${rel}`,
+          targetPath: targetFile,
+          action: "local-only",
+          summary: "Local-only plugin settings (not yet in repository)",
         });
       }
     }
@@ -1309,6 +1563,10 @@ export function computeLocalSnapshot(manifest, installedPlugins, ctx) {
   const selfId = manifest.selfPluginId || DEFAULT_SELF_PLUGIN_ID;
   const syncPluginRevisions = ctx.syncPluginRevisions !== false;
   const syncAgentProfiles = ctx.syncAgentProfiles !== false;
+  const repoTrackedOnly = Boolean(ctx.repoTrackedOnly && ctx.repoPath);
+  const repoPluginSettingsRoot = repoTrackedOnly
+    ? path.join(ctx.repoPath, "settings", "plugin-settings")
+    : null;
   const prevEnabledById = new Map(
     (manifest.plugins?.enabled ?? []).map((p) => [p.id, p]),
   );
@@ -1327,6 +1585,9 @@ export function computeLocalSnapshot(manifest, installedPlugins, ctx) {
     }
     if (plugin.enabled) {
       if (isUnsyncableLocalDirectoryPlugin(plugin, prevEnabledById)) {
+        continue;
+      }
+      if (repoTrackedOnly && !prevEnabledById.has(plugin.id)) {
         continue;
       }
       enabledIds.push(plugin.id);
@@ -1361,10 +1622,17 @@ export function computeLocalSnapshot(manifest, installedPlugins, ctx) {
 
   for (const pluginId of enabledIds) {
     if (excludePlugins.has(pluginId)) continue;
+    if (!isSafeLocalPluginSettingsDir(localPluginSettingsRoot, pluginId)) continue;
     const localDir = path.join(localPluginSettingsRoot, pluginId);
     for (const rel of walkFilesRel(localDir)) {
       const fullRel = `${pluginId}/${rel}`;
       if (excludeFiles.has(fullRel)) continue;
+      if (
+        repoPluginSettingsRoot &&
+        !fs.existsSync(path.join(repoPluginSettingsRoot, fullRel))
+      ) {
+        continue;
+      }
       const srcFile = path.join(localDir, rel);
       const canonical = canonicalizeContent(fs.readFileSync(srcFile, "utf8"), srcFile);
       files[`settings/plugin-settings/${fullRel}`] = createHash("sha256")
@@ -1437,6 +1705,7 @@ export function readSyncState(stateDir) {
       pendingApplyCommit: null,
       pendingSelfRevision: null,
       pendingDaemonReload: false,
+      pendingReloadPlugins: [],
       lastRunAt: null,
       lastOutcome: "idle",
       lastMessage: null,
@@ -1451,6 +1720,9 @@ export function readSyncState(stateDir) {
       pendingApplyCommit: typeof parsed.pendingApplyCommit === "string" ? parsed.pendingApplyCommit : null,
       pendingSelfRevision: typeof parsed.pendingSelfRevision === "string" ? parsed.pendingSelfRevision : null,
       pendingDaemonReload: Boolean(parsed.pendingDaemonReload),
+      pendingReloadPlugins: Array.isArray(parsed.pendingReloadPlugins)
+        ? parsed.pendingReloadPlugins.filter((id) => typeof id === "string" && id.trim().length > 0)
+        : [],
       lastRunAt: typeof parsed.lastRunAt === "string" ? parsed.lastRunAt : null,
       lastOutcome: typeof parsed.lastOutcome === "string" ? parsed.lastOutcome : "idle",
       lastMessage: typeof parsed.lastMessage === "string" ? parsed.lastMessage : null,
@@ -1463,6 +1735,7 @@ export function readSyncState(stateDir) {
       pendingApplyCommit: null,
       pendingSelfRevision: null,
       pendingDaemonReload: false,
+      pendingReloadPlugins: [],
       lastRunAt: null,
       lastOutcome: "idle",
       lastMessage: null,
@@ -1536,12 +1809,14 @@ async function getGitIdentityArgs(repoPath, hostname, env) {
 
 /**
  * Record the current host state as the last synced baseline in sync-state.json.
- * @param {{ stateDir: string; repoPath: string; homeDir: string; syncPluginRevisions?: boolean }} opts
+ * Pass `meta.repoTrackedOnly = true` after `applySync` / `seed-baseline` so un-exported
+ * local-only plugin settings or newly enabled plugins are NOT swallowed into the remote baseline.
+ * @param {{ stateDir: string; repoPath: string; homeDir: string; syncPluginRevisions?: boolean; syncAgentProfiles?: boolean }} opts
  * @param {string} paseoHome
  * @param {NodeJS.ProcessEnv} env
  * @param {any} manifest
  * @param {any[]} installedPlugins
- * @param {{ lastOutcome?: string; lastMessage?: string | null; lastRunAt?: string; overrideSelfRevision?: string | null; pendingSelfRevision?: string | null }} [meta]
+ * @param {{ lastOutcome?: string; lastMessage?: string | null; lastRunAt?: string; overrideSelfRevision?: string | null; pendingSelfRevision?: string | null; repoTrackedOnly?: boolean; clearPendingReloadPlugins?: boolean }} [meta]
  */
 async function recordSyncBaseline(opts, paseoHome, env, manifest, installedPlugins, meta = {}) {
   const fullCommit = await getFullHeadCommit(opts.repoPath, env);
@@ -1551,10 +1826,13 @@ async function recordSyncBaseline(opts, paseoHome, env, manifest, installedPlugi
   const { hash, agentProfilesHash } = computeLocalSnapshot(manifest, installedPlugins, {
     paseoHome,
     homeDir: opts.homeDir,
+    repoPath: opts.repoPath,
+    repoTrackedOnly: Boolean(meta.repoTrackedOnly),
     syncPluginRevisions,
     syncAgentProfiles,
     overrideSelfRevision: meta.overrideSelfRevision,
   });
+  const trackedPluginSettings = listRepoTrackedPluginSettings(opts.repoPath, manifest);
   const prev = readSyncState(opts.stateDir);
   const now = new Date().toISOString();
   const next = {
@@ -1566,11 +1844,15 @@ async function recordSyncBaseline(opts, paseoHome, env, manifest, installedPlugi
       syncPluginRevisions,
       syncAgentProfiles,
       snapshotHash: hash,
+      trackedPluginSettings,
       ...(agentProfilesHash ? { agentProfilesHash } : {}),
       recordedAt: now,
     },
     pendingApplyCommit: null,
     pendingDaemonReload: false,
+    pendingReloadPlugins: meta.clearPendingReloadPlugins
+      ? []
+      : (prev.pendingReloadPlugins ?? []),
     pendingSelfRevision:
       meta.pendingSelfRevision !== undefined ? meta.pendingSelfRevision : null,
     lastRunAt: meta.lastRunAt ?? prev.lastRunAt,
@@ -2078,10 +2360,12 @@ export async function syncExternalGitRepos(manifest, ctx) {
 
 /**
  * Inspect current host, config repo, and pending sync diff.
+ * Internal variant also returns the single authoritative `deletionCheck` so `applySync`
+ * never runs a second inconsistent git history query.
  * @param {object} [rawOpts]
  * @param {boolean} [fetchRemote]
  */
-export async function inspectHost(rawOpts = {}, fetchRemote = false) {
+async function inspectHostInternal(rawOpts = {}, fetchRemote = false) {
   const opts = resolveRuntimeOptions(rawOpts);
   const env = buildEnrichedEnv(opts.homeDir);
 
@@ -2096,6 +2380,8 @@ export async function inspectHost(rawOpts = {}, fetchRemote = false) {
   let extraInstalledPlugins = [];
   let blockReason = null;
   let localChangesDetected = false;
+  /** @type {{ status: "ok" | "no-baseline" | "unavailable"; deleted: Set<string>; reason?: string }} */
+  let deletionCheck = { status: "no-baseline", deleted: new Set() };
 
   if (host.error) {
     blockReason = host.error;
@@ -2111,12 +2397,27 @@ export async function inspectHost(rawOpts = {}, fetchRemote = false) {
     try {
       const manifest = readManifest(opts.repoPath);
       const installed = await listInstalledPlugins(host.cliPath, env);
+      const fullHead = await getFullHeadCommit(opts.repoPath, env);
+      deletionCheck = await listDeletedRepoPluginSettings(
+        opts.repoPath,
+        syncState.baseline?.commit ?? null,
+        fullHead,
+        env,
+        {
+          baselineTrackedPluginSettings: syncState.baseline?.trackedPluginSettings ?? null,
+          manifest,
+        },
+      );
+      if (deletionCheck.status === "unavailable" && deletionCheck.reason) {
+        logInfo(`Deleted plugin-settings history unavailable: ${deletionCheck.reason}`);
+      }
       const computed = computeDiffPlans(manifest, installed, {
         repoPath: opts.repoPath,
         paseoHome: host.paseoHome,
         homeDir: opts.homeDir,
         syncPluginRevisions: opts.syncPluginRevisions,
         syncAgentProfiles: opts.syncAgentProfiles,
+        deletedRepoPluginSettings: deletionCheck.deleted,
       });
       plugins = computed.pluginPlan;
       settings = computed.settingsPlan;
@@ -2141,37 +2442,51 @@ export async function inspectHost(rawOpts = {}, fetchRemote = false) {
 
   const pendingChangesCount =
     plugins.filter((p) => p.action !== "ok").length +
-    settings.filter((s) => s.action !== "ok").length +
+    settings.filter((s) => s.action === "create" || s.action === "update" || s.action === "delete")
+      .length +
     agentProfiles.filter((p) => p.action !== "ok").length +
     externalGitRepos.filter((r) => r.action === "clone" || r.action === "pull").length;
 
   return {
-    checkedAt: new Date().toISOString(),
-    host,
-    repo,
-    plugins,
-    settings,
-    agentProfiles,
-    externalGitRepos,
-    extraInstalledPlugins,
-    pendingChangesCount,
-    canApply: blockReason === null,
-    blockReason,
-    autoSync: {
-      enabled: false,
-      autoPullApply: true,
-      autoExportPush: true,
-      intervalMinutes: 15,
-      running: false,
-      lastRunAt: syncState.lastRunAt,
-      nextRunAt: null,
-      lastOutcome: syncState.lastOutcome,
-      lastMessage: syncState.lastMessage,
-      lastCommit: syncState.lastCommit,
-      baselineCommit: syncState.baseline?.shortCommit ?? null,
-      localChangesDetected,
+    deletionCheck,
+    inspect: {
+      checkedAt: new Date().toISOString(),
+      host,
+      repo,
+      plugins,
+      settings,
+      agentProfiles,
+      externalGitRepos,
+      extraInstalledPlugins,
+      pendingChangesCount,
+      canApply: blockReason === null,
+      blockReason,
+      autoSync: {
+        enabled: false,
+        autoPullApply: true,
+        autoExportPush: true,
+        intervalMinutes: 15,
+        running: false,
+        lastRunAt: syncState.lastRunAt,
+        nextRunAt: null,
+        lastOutcome: syncState.lastOutcome,
+        lastMessage: syncState.lastMessage,
+        lastCommit: syncState.lastCommit,
+        baselineCommit: syncState.baseline?.shortCommit ?? null,
+        localChangesDetected,
+      },
     },
   };
+}
+
+/**
+ * Inspect current host, config repo, and pending sync diff.
+ * @param {object} [rawOpts]
+ * @param {boolean} [fetchRemote]
+ */
+export async function inspectHost(rawOpts = {}, fetchRemote = false) {
+  const { inspect } = await inspectHostInternal(rawOpts, fetchRemote);
+  return inspect;
 }
 
 /**
@@ -2402,7 +2717,10 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
     steps.push({ step: "git-pull", ok: true, detail: pullRes.message });
   }
 
-  const initial = await inspectHost(rawOpts, false);
+  const { inspect: initial, deletionCheck: deletionHistoryCheck } = await inspectHostInternal(
+    rawOpts,
+    false,
+  );
   if (!initial.canApply) {
     throw new Error(initial.blockReason || "Cannot apply sync on this host");
   }
@@ -2428,10 +2746,21 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
   }
 
   const pendingPlugins = initial.plugins.filter((p) => p.action !== "ok");
-  const pendingSettings = initial.settings.filter((s) => s.action !== "ok");
+  const pendingSettings = initial.settings.filter(
+    (s) => s.action === "create" || s.action === "update" || s.action === "delete",
+  );
   const pendingAgentProfiles = (initial.agentProfiles ?? []).filter((p) => p.action !== "ok");
   const selfId = manifest.selfPluginId || DEFAULT_SELF_PLUGIN_ID;
   const syncStateBefore = readSyncState(opts.stateDir);
+  // Only use repo-anchored baseline when deletion history was either verified or unnecessary.
+  // If history between baseline and HEAD is unavailable (e.g. shallow clone on a pre-v0.5.2 baseline),
+  // avoid auto-resurrecting potentially deleted remote files on the next push cycle.
+  const canAnchorBaselineToRepo = deletionHistoryCheck.status !== "unavailable";
+  if (!canAnchorBaselineToRepo) {
+    logInfo(
+      `Skipping repo-anchored baseline exclusion because deletion history is unavailable (${deletionHistoryCheck.reason || "unknown"})`,
+    );
+  }
 
   if (
     pendingPlugins.length === 0 &&
@@ -2448,15 +2777,40 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
     }
     const extRes = await syncExternalGitRepos(manifest, { homeDir: opts.homeDir, env });
     steps.push(...extRes.steps);
+    const pluginsToReload = new Set([
+      ...(syncStateBefore.pendingReloadPlugins ?? []),
+      ...extRes.pluginsToReload,
+    ]);
     const reloadedPlugins = [];
-    for (const pluginId of [...extRes.pluginsToReload].sort()) {
+    for (const pluginId of [...pluginsToReload].sort()) {
       if (pluginId === selfId) continue;
-      logInfo(`Reloading plugin ${pluginId} after external repo sync`);
+      const fromPending = (syncStateBefore.pendingReloadPlugins ?? []).includes(pluginId);
+      logInfo(
+        fromPending
+          ? `Completing pending plugin reload for ${pluginId}`
+          : `Reloading plugin ${pluginId} after external repo sync`,
+      );
       await runCmd(cliPath, ["plugin", "reload", pluginId], { env, timeoutMs: 60_000 });
       reloadedPlugins.push(pluginId);
-      steps.push({ step: `reload:${pluginId}`, ok: true, detail: "Reloaded after external repo update" });
+      steps.push({
+        step: `reload:${pluginId}`,
+        ok: true,
+        detail: fromPending
+          ? "Completed pending reload after interrupted settings apply"
+          : "Reloaded after external repo update",
+      });
     }
-    await recordSyncBaseline(opts, initial.host.paseoHome, env, manifest, installedBefore);
+    const noopMsg =
+      reloadedPlugins.length > 0
+        ? `Synced to ${initial.repo.headCommit || "-"} (reloaded: ${reloadedPlugins.join(", ")})`
+        : `Synced to ${initial.repo.headCommit || "-"}`;
+    await recordSyncBaseline(opts, initial.host.paseoHome, env, manifest, installedBefore, {
+      repoTrackedOnly: canAnchorBaselineToRepo,
+      clearPendingReloadPlugins: true,
+      lastRunAt: new Date().toISOString(),
+      lastOutcome: "pulled-and-applied",
+      lastMessage: noopMsg,
+    });
     const refreshed = await inspectHost(rawOpts, false);
     if (steps.length === 0) {
       steps.push({ step: "noop", ok: true, detail: "Host is already in sync with repository" });
@@ -2507,7 +2861,7 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
   );
   steps.push({ step: "backup", ok: true, detail: `Backup created: ${backupId}` });
 
-  const touchedPlugins = new Set();
+  const touchedPlugins = new Set(syncStateBefore.pendingReloadPlugins ?? []);
   const installedById = new Map(installedBefore.map((p) => [p.id, p]));
   let pendingSelfUpdateItem = null;
 
@@ -2576,8 +2930,50 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
   const externalMap = new Map(
     (manifest.settings?.externalFiles ?? []).map((e) => [e.repoPath, e]),
   );
+  const localPluginSettingsRoot = path.join(initial.host.paseoHome, "plugin-settings");
+  /** @type {Map<string, Set<string>>} */
+  const repoTrackedLowerToInodes = new Map();
+  for (const s of initial.settings) {
+    if (s.kind === "plugin-setting" && (s.action === "ok" || s.action === "create" || s.action === "update")) {
+      const inodeKey = getFileInodeKey(s.targetPath);
+      if (inodeKey) {
+        const lower = s.label.toLowerCase();
+        const set = repoTrackedLowerToInodes.get(lower) ?? new Set();
+        set.add(inodeKey);
+        repoTrackedLowerToInodes.set(lower, set);
+      }
+    }
+  }
+
+  const persistPendingReloadPlugin = (pluginId) => {
+    if (!pluginId || pluginId === selfId) return;
+    touchedPlugins.add(pluginId);
+    const curState = readSyncState(opts.stateDir);
+    const merged = [...new Set([...(curState.pendingReloadPlugins ?? []), pluginId])].sort();
+    writeSyncState(opts.stateDir, {
+      ...curState,
+      pendingReloadPlugins: merged,
+    });
+  };
 
   for (const s of pendingSettings) {
+    if (s.action === "delete") {
+      if (!isRealFileStrictlyInside(localPluginSettingsRoot, s.targetPath)) {
+        logInfo(`Skipping unsafe delete target outside plugin-settings: ${s.targetPath}`);
+        continue;
+      }
+      const deleteInode = getFileInodeKey(s.targetPath);
+      const caseAliasInodes = repoTrackedLowerToInodes.get(s.label.toLowerCase());
+      if (deleteInode && caseAliasInodes?.has(deleteInode)) {
+        logInfo(`Skipping case-aliased delete target still tracked by repository: ${s.targetPath}`);
+        continue;
+      }
+      logInfo(`Removing setting ${s.label} (${s.targetPath})`);
+      persistPendingReloadPlugin(s.pluginId);
+      fs.unlinkSync(s.targetPath);
+      steps.push({ step: `setting:${s.label}`, ok: true, detail: `delete ${s.targetPath}` });
+      continue;
+    }
     const repoFile = path.join(opts.repoPath, s.repoPath);
     let content = fs.readFileSync(repoFile, "utf8");
     const extSpec = externalMap.get(s.repoPath);
@@ -2586,8 +2982,15 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
     }
     const formatted = canonicalizeContent(content, s.targetPath);
     logInfo(`Writing setting ${s.label} -> ${s.targetPath}`);
+    persistPendingReloadPlugin(s.pluginId);
     writeFileAtomic(s.targetPath, formatted);
-    touchedPlugins.add(s.pluginId);
+    const writtenInode = getFileInodeKey(s.targetPath);
+    if (writtenInode && s.kind === "plugin-setting") {
+      const lower = s.label.toLowerCase();
+      const set = repoTrackedLowerToInodes.get(lower) ?? new Set();
+      set.add(writtenInode);
+      repoTrackedLowerToInodes.set(lower, set);
+    }
     steps.push({ step: `setting:${s.label}`, ok: true, detail: `${s.action} ${s.targetPath}` });
   }
 
@@ -2659,22 +3062,38 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
 
   // 3. Reload plugins whose settings changed
   const reloadedPlugins = [];
-  for (const pluginId of [...touchedPlugins].sort()) {
-    if (pluginId === selfId) continue;
+  const remainingReloads = new Set([...touchedPlugins].filter((id) => id && id !== selfId));
+  for (const pluginId of [...remainingReloads].sort()) {
     logInfo(`Reloading plugin ${pluginId}`);
     await runCmd(cliPath, ["plugin", "reload", pluginId], { env, timeoutMs: 60_000 });
     reloadedPlugins.push(pluginId);
+    remainingReloads.delete(pluginId);
+    const curState = readSyncState(opts.stateDir);
+    writeSyncState(opts.stateDir, {
+      ...curState,
+      pendingReloadPlugins: [...remainingReloads].sort(),
+    });
     steps.push({ step: `reload:${pluginId}`, ok: true, detail: "Reloaded after settings update" });
   }
 
   // 4. Handle self plugin (paseo-fleet-sync) revision update last
+  const applySummaryMsg =
+    reloadedPlugins.length > 0
+      ? `Synced to ${initial.repo.headCommit || "-"} (reloaded: ${reloadedPlugins.join(", ")})`
+      : `Synced to ${initial.repo.headCommit || "-"}`;
+
   if (pendingSelfUpdateItem) {
     const desiredSelfRev = pendingSelfUpdateItem.desiredRevision || null;
     if (detachedSelfUpdate) {
       const installedNow = await listInstalledPlugins(cliPath, env);
       await recordSyncBaseline(opts, initial.host.paseoHome, env, manifest, installedNow, {
+        repoTrackedOnly: canAnchorBaselineToRepo,
+        clearPendingReloadPlugins: true,
         overrideSelfRevision: desiredSelfRev,
         pendingSelfRevision: desiredSelfRev,
+        lastRunAt: new Date().toISOString(),
+        lastOutcome: "pulled-and-applied",
+        lastMessage: applySummaryMsg,
       });
       logInfo(`Scheduling detached self-update for ${selfId} -> ${shortRev(desiredSelfRev)}`);
       scheduleDetachedSelfUpdate(cliPath, selfId, env, desiredSelfRev);
@@ -2706,7 +3125,13 @@ export async function applySync(rawOpts = {}, applyOpts = {}) {
   }
 
   const installedAfter = await listInstalledPlugins(cliPath, env);
-  await recordSyncBaseline(opts, initial.host.paseoHome, env, manifest, installedAfter);
+  await recordSyncBaseline(opts, initial.host.paseoHome, env, manifest, installedAfter, {
+    repoTrackedOnly: canAnchorBaselineToRepo,
+    clearPendingReloadPlugins: true,
+    lastRunAt: new Date().toISOString(),
+    lastOutcome: "pulled-and-applied",
+    lastMessage: applySummaryMsg,
+  });
   const finalInspect = await inspectHost(rawOpts, false);
   return {
     ok: true,
@@ -2975,16 +3400,29 @@ export async function exportAndPush(rawOpts = {}, exportOpts = {}) {
 
   for (const pluginId of [...enabledIdSet].sort()) {
     if (excludePlugins.has(pluginId)) continue;
+    if (!isSafeLocalPluginSettingsDir(localPluginSettingsRoot, pluginId)) continue;
     const localDir = path.join(localPluginSettingsRoot, pluginId);
     const repoDir = path.join(repoPluginSettingsRoot, pluginId);
     const exportedRels = new Set();
+    /** @type {Map<string, Set<string>>} */
+    const exportedLowerToInodes = new Map();
+    /** @type {Map<string, string>} */
+    const existingRepoLowerToRel = new Map();
+    if (fs.existsSync(repoDir)) {
+      for (const existingRel of walkFilesRel(repoDir)) {
+        existingRepoLowerToRel.set(existingRel.toLowerCase(), existingRel);
+      }
+    }
 
     for (const rel of walkFilesRel(localDir)) {
       const fullRel = `${pluginId}/${rel}`;
       if (excludeFiles.has(fullRel)) continue;
-      exportedRels.add(rel);
+      // Preserve existing repository casing when a local file on a case-insensitive FS
+      // differs only in case from an existing repo entry (prevents case-only churn/deletion).
+      const targetRel = existingRepoLowerToRel.get(rel.toLowerCase()) ?? rel;
+      exportedRels.add(targetRel);
       const srcFile = path.join(localDir, rel);
-      const dstFile = path.join(repoDir, rel);
+      const dstFile = path.join(repoDir, targetRel);
       const content = canonicalizeContent(fs.readFileSync(srcFile, "utf8"), srcFile);
       const prev = fs.existsSync(dstFile)
         ? canonicalizeContent(fs.readFileSync(dstFile, "utf8"), dstFile)
@@ -2992,14 +3430,25 @@ export async function exportAndPush(rawOpts = {}, exportOpts = {}) {
       if (prev !== content) {
         writeFileAtomic(dstFile, content);
       }
+      const dstInode = getFileInodeKey(dstFile);
+      if (dstInode) {
+        const lower = targetRel.toLowerCase();
+        const set = exportedLowerToInodes.get(lower) ?? new Set();
+        set.add(dstInode);
+        exportedLowerToInodes.set(lower, set);
+      }
     }
 
     // Remove stale files in repo for this enabled plugin if removed locally.
     if (fs.existsSync(repoDir)) {
       for (const rel of walkFilesRel(repoDir)) {
-        if (!exportedRels.has(rel)) {
-          fs.unlinkSync(path.join(repoDir, rel));
+        if (exportedRels.has(rel)) continue;
+        const candidateFile = path.join(repoDir, rel);
+        const candidateInode = getFileInodeKey(candidateFile);
+        if (candidateInode && exportedLowerToInodes.get(rel.toLowerCase())?.has(candidateInode)) {
+          continue;
         }
+        fs.unlinkSync(candidateFile);
       }
     }
   }
@@ -3059,7 +3508,17 @@ export async function exportAndPush(rawOpts = {}, exportOpts = {}) {
       await runCmd("git", ["-C", opts.repoPath, "push"], { env, timeoutMs: 60_000 });
       pushedPending = true;
     }
-    await recordSyncBaseline(opts, initial.host.paseoHome, env, nextManifestCore, installed);
+    const hasUnpushed = !pushedPending && initial.repo.ahead > 0;
+    const noChangeMsg = pushedPending
+      ? `Pushed ${initial.repo.ahead} pending commit(s) to remote.`
+      : hasUnpushed
+        ? `No new changes to export (${initial.repo.ahead} local commit(s) pending push).`
+        : "No changes to export; repository already matches this host.";
+    await recordSyncBaseline(opts, initial.host.paseoHome, env, nextManifestCore, installed, {
+      lastRunAt: new Date().toISOString(),
+      lastOutcome: pushedPending ? "exported-and-pushed" : hasUnpushed ? "skipped" : "in-sync",
+      lastMessage: noChangeMsg,
+    });
     const inspectAfter = await inspectHost(rawOpts, false);
     return {
       ok: true,
@@ -3123,7 +3582,14 @@ export async function exportAndPush(rawOpts = {}, exportOpts = {}) {
     }
   }
 
-  await recordSyncBaseline(opts, initial.host.paseoHome, env, nextManifestCore, installed);
+  const exportDoneMsg = pushed
+    ? `Committed ${commitHash} and pushed to remote.`
+    : `Committed ${commitHash} locally (push skipped).`;
+  await recordSyncBaseline(opts, initial.host.paseoHome, env, nextManifestCore, installed, {
+    lastRunAt: new Date().toISOString(),
+    lastOutcome: pushed ? "exported-and-pushed" : "skipped",
+    lastMessage: exportDoneMsg,
+  });
   const inspectAfter = await inspectHost(rawOpts, false);
   return {
     ok: true,
@@ -3131,9 +3597,7 @@ export async function exportAndPush(rawOpts = {}, exportOpts = {}) {
     committed: true,
     pushed,
     commitHash,
-    message: pushed
-      ? `Committed ${commitHash} and pushed to remote.`
-      : `Committed ${commitHash} locally (push skipped).`,
+    message: exportDoneMsg,
     inspect: inspectAfter,
   };
 }
@@ -3466,6 +3930,7 @@ export async function runMutualSyncCycle(rawOpts = {}, cycleOpts = {}) {
       resumingInterruptedApply:
         pendingSelfRetry ||
         Boolean(evalState.syncState.pendingDaemonReload) ||
+        (evalState.syncState.pendingReloadPlugins?.length ?? 0) > 0 ||
         Boolean(
           evalState.syncState.pendingApplyCommit &&
             fullHead &&
@@ -3491,7 +3956,18 @@ export async function runMutualSyncCycle(rawOpts = {}, cycleOpts = {}) {
         extRes && extRes.changedCount > 0
           ? `${decision.reason}; synced external repos: ${extRes.changedSummaries.join(", ")}`
           : decision.reason;
+      const seedDeletionCheck = await listDeletedRepoPluginSettings(
+        opts.repoPath,
+        evalState.syncState.baseline?.commit ?? null,
+        fullHead,
+        env,
+        {
+          baselineTrackedPluginSettings: evalState.syncState.baseline?.trackedPluginSettings ?? null,
+          manifest,
+        },
+      );
       await recordSyncBaseline(opts, initial.host.paseoHome, env, manifest, installed, {
+        repoTrackedOnly: seedDeletionCheck.status !== "unavailable",
         lastRunAt: new Date().toISOString(),
         lastOutcome: outcome,
         lastMessage: msg,

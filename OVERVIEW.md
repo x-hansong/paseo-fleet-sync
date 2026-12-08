@@ -8,7 +8,8 @@ Each Paseo daemon reads and writes the same declarative `manifest.json` and sett
 
 Each host stores a local 3-way sync baseline under `~/.local/state/paseo-fleet-sync/sync-state.json`. When background sync runs (30 seconds after daemon startup and on the configured interval):
 
-- If only the remote repository has new commits, the host pulls fast-forward, creates a local backup, applies plugin and settings changes, and reloads only affected plugins.
+- If only the remote repository has new commits, the host pulls fast-forward, creates a local backup, applies plugin and settings changes (including removing files deleted in the repository since the host's last baseline), and reloads only affected plugins.
+- Local-only plugin settings files that do not yet exist in the repository are preserved on disk and excluded from the post-apply baseline (surfaced as `LOCAL ONLY`), so resolving a conflict with **Pull & Apply** never swallows newly created local configs and lets the next sync cycle push them to peer hosts.
 - If only the local host has plugin or whitelisted settings changes since its last synced baseline, the host exports, commits, and pushes them to the private repository so other hosts pick them up automatically.
 - If both the local host and the remote repository changed concurrently, automatic sync pauses and prompts you in the UI to either apply remote changes or force-push local changes.
 

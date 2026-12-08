@@ -28,6 +28,7 @@ const ZH = {
   versionOk: "版本一致",
   versionMismatch: "版本不匹配",
   inSync: "已全部同步",
+  localChangesBadge: "有本机待推送改动",
   pendingChanges: "项待同步变更",
   uninitialized: "尚未克隆",
   dirtyWarning: "工作区有未提交修改",
@@ -95,6 +96,13 @@ const ZH = {
   profileDetailCreate: "将在本机新增该 Profile",
   profileDetailUpdatePrefix: "更新字段：",
   profileDetailDelete: "将移除仓库中不存在的 Profile（replace 模式）",
+  settingActionOk: "已同步",
+  settingActionCreate: "新增",
+  settingActionUpdate: "更新",
+  settingActionDelete: "移除",
+  settingActionLocalOnly: "仅本机",
+  settingDetailDelete: "远端仓库已删除，同步时将先备份再移除本机文件",
+  settingDetailLocalOnly: "仅存在于本机（尚未入仓），下次同步或手动导出可推送给其他主机",
 };
 
 const EN: typeof ZH = {
@@ -124,6 +132,7 @@ const EN: typeof ZH = {
   versionOk: "Version OK",
   versionMismatch: "Version Mismatch",
   inSync: "All In Sync",
+  localChangesBadge: "Local Changes Pending",
   pendingChanges: "pending change(s)",
   uninitialized: "Not cloned yet",
   dirtyWarning: "Working tree has uncommitted changes",
@@ -191,6 +200,13 @@ const EN: typeof ZH = {
   profileDetailCreate: "Create profile on this host",
   profileDetailUpdatePrefix: "Update ",
   profileDetailDelete: "Remove profile not in repository (replace mode)",
+  settingActionOk: "OK",
+  settingActionCreate: "CREATE",
+  settingActionUpdate: "UPDATE",
+  settingActionDelete: "DELETE",
+  settingActionLocalOnly: "LOCAL ONLY",
+  settingDetailDelete: "Deleted in repository; will back up and remove locally on apply",
+  settingDetailLocalOnly: "Local-only file (not yet in repository); push via next sync or Export & Push",
 };
 
 export type MessageKey = keyof typeof ZH;

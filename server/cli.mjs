@@ -122,7 +122,7 @@ function printInspect(res) {
   console.log(`\nSettings (${res.settings.length}):`);
   for (const s of res.settings) {
     const tag = s.action === "ok" ? "OK" : s.action.toUpperCase();
-    console.log(`  [${tag.padEnd(6)}] ${s.label} — ${s.summary}`);
+    console.log(`  [${tag.padEnd(10)}] ${s.label} — ${s.summary}`);
   }
   if (Array.isArray(res.agentProfiles) && res.agentProfiles.length > 0) {
     console.log(`\nAgent Profiles (${res.agentProfiles.length}):`);
